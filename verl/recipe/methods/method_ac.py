@@ -25,6 +25,7 @@ def method_ac(
     max_response_length: int = 4640,
     think_budget: int | None = 4096,
     answer_budget: int = 512,
+    max_turns: int = 6,  # generations per rollout; a stray request gets "No more hints" and goes on
     reward_function: str = "compute_score",
     forced_penalty: float = 0.1,
     norm_adv_by_std: bool = True,

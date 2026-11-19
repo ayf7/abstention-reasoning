@@ -30,6 +30,11 @@ ENGINE = {
     "think_budget": ("actor_rollout_ref.rollout.think_budget",),
     "answer_budget": ("actor_rollout_ref.rollout.answer_budget",),
     "reward_function": ("custom_reward_function.name",),
+    # Hint loop (verl/workers/rollout/hint_loop.py), which answer forcing also runs through.
+    "allow_hint": ("allow_hint",),
+    "max_hints": ("actor_rollout_ref.rollout.max_hints",),
+    "max_turns": ("actor_rollout_ref.rollout.max_turns",),
+    "nested_request": ("actor_rollout_ref.rollout.nested_request",),
 }
 
 

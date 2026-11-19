@@ -1097,18 +1097,18 @@ def train_rl(
 
     # vLLM rollout (verl's default backend and default sync mode; the SGLang
     # backend and the async rollout modes were never used by any recorded run).
-    # Add allow_hint flag for multi-turn hint generation
-    if allow_hint:
-        cmd.append("allow_hint=True")
-    # Add max_hints limit for rollout
-    if max_hints is not None:
-        cmd.append(f"+actor_rollout_ref.rollout.max_hints={max_hints}")
-    # Add max_turns for loop bound (model gets extra turns after hints exhausted)
-    cmd.append(f"+actor_rollout_ref.rollout.max_turns={max_turns}")
-    # Inline <request></request>: the rollout keeps the think block open across
-    # hint exchanges instead of closing and reopening it around each one.
-    if method is not None and method.nested_request:
-        cmd.append("+actor_rollout_ref.rollout.nested_request=True")
+    # Hint-loop settings: a registered method's function sets its own.
+    if not rl_method:
+        if allow_hint:
+            cmd.append("allow_hint=True")
+        if max_hints is not None:
+            cmd.append(f"+actor_rollout_ref.rollout.max_hints={max_hints}")
+        # Loop bound: the model gets extra turns after the hints run out.
+        cmd.append(f"+actor_rollout_ref.rollout.max_turns={max_turns}")
+        # Inline <request></request>: the rollout keeps the think block open across
+        # hint exchanges instead of closing and reopening it around each one.
+        if method is not None and method.nested_request:
+            cmd.append("+actor_rollout_ref.rollout.nested_request=True")
 
     if task.rl_reward_manager is not None:
         cmd.append(f"reward_model.reward_manager={task.rl_reward_manager}")
