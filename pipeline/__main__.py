@@ -552,7 +552,7 @@ def main():
     p.add_argument("--top-p", type=float, default=0.9, help="Top-p")
     p.add_argument("--num-samples", type=int, default=1, help="Number of samples per prompt (best selected by --sample-strategy)")
     p.add_argument("--sample-strategy", default=None,
-        choices=["shortest_cot", "most_hints", "random_correct", "random"],
+        choices=["shortest_cot", "most_hints", "random_correct", "random", "all"],
         help="Selection strategy when --num-samples > 1 (default: most_hints for "
              "multi-turn, shortest_cot otherwise). 'random_correct' picks uniformly "
              "among correct samples and DROPS problems with no correct sample; the "
@@ -560,7 +560,8 @@ def main():
              "the achieved distribution (most_hints inflates hint counts). 'random' "
              "picks uniformly among ALL samples regardless of correctness and never "
              "drops a problem -- use when the representative sample's own "
-             "correctness is the signal you want preserved (e.g. method_c).")
+             "correctness is the signal you want preserved (e.g. method_c). 'all' keeps "
+             "every sample: one record per prompt with a `samples` list and its pass rate.")
     p.add_argument("--tensor-parallel-size", type=int, default=1, help="Tensor parallel size")
     p.add_argument("--data-parallel-size", type=int, default=1,
         help="Independent model replicas; prompts are sharded across them. The cluster "

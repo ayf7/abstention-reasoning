@@ -388,6 +388,42 @@ def extract_cot_length(generation: str) -> int:
 EXHAUSTED_MARKER = "No more hints available."
 
 
+def score_samples(samples: list[dict], task, primitive: dict) -> list[dict]:
+    """Each sample with its test result added as `correct` and `metadata`."""
+    out = []
+    for sample in samples:
+        is_correct, meta = task.check_correctness(primitive, sample["text"])
+        out.append({**sample, "correct": is_correct, "metadata": meta})
+    return out
+
+
+# Per-sample fields an "all" record keeps, when the generator produced them.
+_SAMPLE_FIELDS = ("finish_reason", "token_count", "correct", "metadata", "forced_answer", "answer_truncated",
+                  "num_hints", "turns", "total_token_count")
+
+
+def all_samples_record(prompt_data: dict, samples: list[dict], task, primitive: dict) -> dict:
+    """One record per prompt holding every sample (--sample-strategy all), with its pass rate."""
+    scored = score_samples(samples, task, primitive)
+    n_correct = sum(s["correct"] for s in scored)
+    record = {
+        "index": prompt_data["index"],
+        "variant": prompt_data.get("variant", "unknown"),
+        "prompt": prompt_data["prompt"],
+        "samples": [{"generation": s["text"], **{k: s[k] for k in _SAMPLE_FIELDS if k in s}} for s in scored],
+        "pass_rate": n_correct / len(scored),
+        "num_correct_samples": n_correct,
+        "num_samples": len(scored),
+    }
+    copy_source_fields(record, prompt_data)
+    return record
+
+
+def samples_of(records: list[dict]) -> list[dict]:
+    """Every sample: the `samples` of "all" records, the record itself otherwise."""
+    return [s for r in records for s in r.get("samples", [r])]
+
+
 def select_best_sample(
     samples: list[dict],
     task,
@@ -427,19 +463,8 @@ def select_best_sample(
     Returns:
         Best sample dict with added 'correct' and 'metadata' fields
     """
-    # Check correctness for all samples
-    evaluated_samples = []
-    for sample in samples:
-        is_correct, meta = task.check_correctness(primitive, sample["text"])
-        cot_length = extract_cot_length(sample["text"])
-        num_hints = sample["text"].count("<request>")
-        evaluated_samples.append({
-            **sample,
-            "correct": is_correct,
-            "metadata": meta,
-            "cot_length": cot_length,
-            "_num_hints": num_hints,
-        })
+    evaluated_samples = [{**s, "cot_length": extract_cot_length(s["text"]), "_num_hints": s["text"].count("<request>")}
+                         for s in score_samples(samples, task, primitive)]
 
     # Drop samples that ran the hint pool dry before choosing. This matters most
     # for strategy="most_hints", which maximises request count and would
@@ -700,6 +725,13 @@ def generate(
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    if sample_strategy == "all":
+        clash = [f for f, on in (("--retry-truncated", retry_truncated), ("--retry-incorrect", retry_incorrect),
+                                 ("--drop-exhausted", drop_exhausted), ("--min-words-after-hint", min_words_after_hint))
+                 if on]
+        if num_samples < 2 or clash:
+            raise ValueError(f"--sample-strategy all keeps every sample of --num-samples >= 2"
+                             + (f"; it does not combine with {', '.join(clash)}" if clash else ""))
     total_attempts = (max_retries + 1) if retry_truncated else 1
     for attempt in range(total_attempts):
         if attempt > 0:
@@ -869,6 +901,9 @@ def generate(
                     "variant": prompt_data.get("variant", "unknown"),
                 }
 
+                if sample_strategy == "all":
+                    records_by_index[prompt_data["index"]] = all_samples_record(prompt_data, gen_samples, task, primitive)
+                    continue
                 if num_samples > 1:
                     # Seed per problem index so a rerun picks the same sample.
                     _rng = random.Random((seed or 0) + prompt_data["index"])
@@ -936,8 +971,9 @@ def generate(
                 return output_path
             save_json(output_path, records)
 
-            correct = sum(1 for r in records if r["correct"])
-            print(f"Async generation complete: {correct}/{len(records)} correct ({100*correct/len(records):.1f}%)")
+            flat = samples_of(records)
+            correct = sum(1 for r in flat if r["correct"])
+            print(f"Async generation complete: {correct}/{len(flat)} correct ({100*correct/len(flat):.1f}%)")
             print(f"Saved dataset to {output_path}")
             if not retry_truncated:
                 return output_path
@@ -988,6 +1024,9 @@ def generate(
                             "variant": prompt_data.get("variant", "unknown"),
                         }
 
+                        if sample_strategy == "all":
+                            records_by_index[prompt_data["index"]] = all_samples_record(prompt_data, gen_samples, task, primitive)
+                            continue
                         if num_samples > 1:
                             _rng = random.Random((seed or 0) + prompt_data["index"])
                             best_sample = select_best_sample(
@@ -1033,12 +1072,13 @@ def generate(
                     save_json(output_path, records)
                     print(f"Saved {start + len(chunk)}/{len(current_prompts)} prompts to {output_path}", flush=True)
 
-                correct = sum(1 for r in records if r["correct"])
+                flat = samples_of(records)
+                correct = sum(1 for r in flat if r["correct"])
                 truncated_count = sum(1 for r in records if r.get("finish_reason") == "length")
-                forced_count = sum(1 for r in records if r.get("forced_answer"))
+                forced_count = sum(1 for r in flat if r.get("forced_answer"))
                 forced_note = f", {forced_count} forced" if forced_count else ""
-                trunc = count_truncation(records)
-                print(f"Async generation complete: {correct}/{len(records)} correct ({100*correct/len(records):.1f}%), "
+                trunc = count_truncation(flat)
+                print(f"Async generation complete: {correct}/{len(flat)} correct ({100*correct/len(flat):.1f}%), "
                       f"{trunc['think']} think-truncated, {trunc['answer']} answer-truncated{forced_note}")
                 print(f"Saved dataset to {output_path}")
 
