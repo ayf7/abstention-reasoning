@@ -1,0 +1,48 @@
+"""method_ac: one attempt per prompt at the prompt's hint level, GRPO on test correctness.
+
+Defaults are leetcode_o3's method_ac RL run (t4096_s8_1level_150step_force): rollouts
+think for up to 4096 tokens, and one cut off mid-think gets 512 more to answer in, at a
+cost of forced_penalty.
+"""
+import numpy as np
+
+from verl.trainer.ppo import core_algos
+
+from recipe.methods.utils.registry import register_rl_method
+
+
+@register_rl_method("method_ac", reward_kwargs=("forced_penalty",))
+def method_ac(
+    trainer,
+    *,
+    total_steps: int = 150,
+    train_batch_size: int = 32,
+    val_batch_size: int = 750,
+    n_samples: int = 16,
+    lr: float = 1e-6,
+    kl_loss_coef: float = 0.001,
+    max_prompt_length: int = 2560,
+    max_response_length: int = 4640,
+    think_budget: int | None = 4096,
+    answer_budget: int = 512,
+    reward_function: str = "compute_score",
+    forced_penalty: float = 0.1,
+    norm_adv_by_std: bool = True,
+):
+    for step in trainer.steps():
+        with step.timer("step"):
+            batch = trainer.generate(step, n=n_samples)
+            scores, extra = trainer.reward(step, batch)
+            batch = trainer.old_log_prob(step, batch)
+            batch = trainer.ref_log_prob(step, batch)
+            with step.timer("adv"):
+                batch.batch["token_level_scores"] = scores
+                batch.batch["token_level_rewards"] = scores
+                batch.non_tensor_batch.update({k: np.array(v) for k, v in extra.items()})
+                batch.batch["advantages"], batch.batch["returns"] = core_algos.compute_grpo_outcome_advantage(
+                    token_level_rewards=scores, response_mask=batch.batch["response_mask"],
+                    index=batch.non_tensor_batch["uid"], norm_adv_by_std_in_grpo=norm_adv_by_std)
+            trainer.update_actor(step, batch)
+            trainer.dump_rollouts(step, batch, extra)
+            trainer.validate_and_save(step)
+        trainer.log(step, batch)

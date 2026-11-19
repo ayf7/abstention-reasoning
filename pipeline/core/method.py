@@ -68,6 +68,9 @@ class Method:
     - reward_kwargs: Additional arguments for reward function
     - multi_turn: Enable multi-turn hint generation in RL (default: False)
     - mask_response_tokens: Mask <response>...</response> tokens during SFT (default: False)
+    - rl_method: Registered RL method (verl/recipe/methods/<name>.py) that train_rl runs.
+      Its function holds the RL settings, reward included, so a config that names one
+      sets no reward_function or reward_kwargs.
 
     Methods also provide auto-derived artifact paths based on task and method name.
     """
@@ -88,6 +91,7 @@ class Method:
     nested_request: bool = False  # Keep <request></request> inside the <think> block
                                   # instead of after it, so </think> stays the single
                                   # irreversible commit point right before <answer>.
+    rl_method: str | None = None
 
     # Backwards compatibility alias
     @property
@@ -136,6 +140,8 @@ class Method:
         # templates, the __suffix on every prompt and dataset file, and the
         # model group directory, so a `name:` key free to disagree with the
         # file it sits in would be a second source of truth for all three.
+        if "rl_method" in data and (rl_owned := {"reward_function", "reward_kwargs"} & data.keys()):
+            raise ValueError(f"{config_path}: rl_method {data['rl_method']!r} sets the reward; remove {sorted(rl_owned)}")
         return cls(
             name=config_path.stem,
             template_variant=data["template_variant"],
@@ -147,6 +153,7 @@ class Method:
             max_hints=data.get("max_hints"),
             hint_transition=data.get("hint_transition", True),
             nested_request=data.get("nested_request", False),
+            rl_method=data.get("rl_method"),
         )
 
     @staticmethod

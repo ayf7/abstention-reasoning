@@ -4,11 +4,12 @@ Training commands - SFT, RL, and checkpoint conversion.
 
 import os
 import re
+import sys
 import shutil
 from pathlib import Path
 
 from pipeline.core.io import load_json
-from pipeline.core.method import Method, resolve_data_name, resolve_models_name
+from pipeline.core.method import REPO_ROOT, Method, resolve_data_name, resolve_models_name
 from pipeline.core.utils import ForceAnswer
 from pipeline.core.utils import model_short_name as _get_model_short_name
 from pipeline.tasks import get_task
@@ -672,6 +673,9 @@ def _guard_existing_run(
 # Response-tensor room for the tokens a forced answer adds besides the answer
 # itself: the "\n</think>\n\n<answer>" scaffold and the closing </answer>.
 FORCED_ANSWER_MARGIN = 32
+# train_rl arguments a registered RL method sets itself (verl/recipe/methods/).
+RL_METHOD_OWNED = ("train_batch_size", "val_batch_size", "learning_rate", "total_steps", "kl_coef",
+                   "n_samples", "max_prompt_length", "max_response_length", "force_answer")
 
 
 def train_rl(
@@ -766,13 +770,25 @@ def train_rl(
     data_name = resolve_data_name(task_name, data_name)
     models_name = resolve_models_name(data_name, models_name)
 
-    # Get repo root (assumes we're running from repo root)
-    repo_root = Path.cwd()
+    repo_root = REPO_ROOT
 
     # Load method config if specified
     method = None
     if method_name is not None:
         method = Method.load(method_name, task_name)
+    rl_method = method.rl_method if method is not None else None
+    if rl_method:
+        # A registered method's function holds these; a flag would silently lose to it.
+        import inspect
+
+        defaults = {k: p.default for k, p in inspect.signature(train_rl).parameters.items()}
+        given = {k: v for k, v in locals().items() if k in RL_METHOD_OWNED and v != defaults[k]}
+        if reward_kwargs_overrides:
+            given["reward_kwargs_overrides"] = reward_kwargs_overrides
+        if given:
+            raise ValueError(f"method {method.name} runs RL method {rl_method!r}, whose function sets "
+                             f"{sorted(given)}; change them in verl/recipe/methods/{rl_method}.py "
+                             f"or with --override +method.params.<name>=<value>")
 
     # Validate mutual exclusion
     if base_model is not None and sft_model_path is not None:
@@ -954,8 +970,11 @@ def train_rl(
     print(f"Actor Model: {actor_model}")
     print(f"Train Prompts: {train_prompts_path}")
     print(f"Val Prompts: {val_prompts_path or 'None (no validation)'}")
-    print(f"Reward Function: {reward_function_path}:{reward_function_name}")
-    print(f"Reward Kwargs: {reward_kwargs}")
+    if rl_method:
+        print(f"RL Method: verl/recipe/methods/{rl_method}.py (sets batch sizes, lr, steps, lengths, reward)")
+    else:
+        print(f"Reward Function: {reward_function_path}:{reward_function_name}")
+        print(f"Reward Kwargs: {reward_kwargs}")
     print(f"Multi-Turn: {allow_hint}")
     if interaction_name:
         print(f"Interaction: {interaction_name}")
@@ -966,9 +985,10 @@ def train_rl(
     print(f"Output Model: {output_path}")
     print(f"Project: {project_name}")
     print(f"Experiment: {experiment_name}")
-    print(f"Batch Size: {train_batch_size}")
-    print(f"Learning Rate: {learning_rate}")
-    print(f"Total Steps: {total_steps}")
+    if not rl_method:
+        print(f"Batch Size: {train_batch_size}")
+        print(f"Learning Rate: {learning_rate}")
+        print(f"Total Steps: {total_steps}")
     print(f"Wandb: {wandb}")
     if template_content:
         print(f"Template: {method.template_variant}/rl.txt")
@@ -992,32 +1012,41 @@ def train_rl(
               f"{force_answer.answer_tokens}-token answer budget, "
               f"response tensor {response_tensor_length}")
 
-    cmd = [
-        "python3", "-m", "verl.trainer.main_ppo",
-        f"hydra.run.dir={checkpoints_dir}",
-        "algorithm.adv_estimator=grpo",
-        f"data.train_files={train_prompts_path}",
-        f"data.val_files={val_prompts_path or train_prompts_path}",
+    # The settings an RL method owns: a registered method's function supplies them.
+    method_settings = [
         f"data.train_batch_size={train_batch_size}",
         f"data.val_batch_size={val_batch_size}",
         f"data.max_prompt_length={max_prompt_length}",
         f"data.max_response_length={response_tensor_length}",
-        f"custom_reward_function.path={reward_function_path}",
         f"custom_reward_function.name={reward_function_name}",
+        f"actor_rollout_ref.actor.optim.lr={learning_rate}",
+        f"actor_rollout_ref.actor.ppo_mini_batch_size={train_batch_size}",
+        f"actor_rollout_ref.rollout.n={n_samples}",
+        f"algorithm.kl_ctrl.kl_coef={kl_coef}",
+        f"trainer.total_training_steps={total_steps}",
+    ]
+    if force_answer is not None:
+        method_settings.append(f"actor_rollout_ref.rollout.think_budget={force_answer.think_tokens}")
+        method_settings.append(f"actor_rollout_ref.rollout.answer_budget={force_answer.answer_tokens}")
+    method_settings += [f"+custom_reward_function.reward_kwargs.{k}={v}" for k, v in reward_kwargs.items()]
+
+    cmd = [
+        sys.executable, "-m", "recipe.methods.utils.main" if rl_method else "verl.trainer.main_ppo",
+        f"hydra.run.dir={checkpoints_dir}",
+        "algorithm.adv_estimator=grpo",
+        f"data.train_files={train_prompts_path}",
+        f"data.val_files={val_prompts_path or train_prompts_path}",
+        f"custom_reward_function.path={reward_function_path}",
         f"actor_rollout_ref.model.path={actor_model}",
         "actor_rollout_ref.model.use_remove_padding=True",
         "actor_rollout_ref.actor.use_dynamic_bsz=True",
-        f"actor_rollout_ref.actor.optim.lr={learning_rate}",
-        f"actor_rollout_ref.actor.ppo_mini_batch_size={train_batch_size}",
         "actor_rollout_ref.actor.use_kl_loss=True",
         "actor_rollout_ref.actor.ppo_micro_batch_size=8",
-        f"actor_rollout_ref.rollout.n={n_samples}",
         f"actor_rollout_ref.rollout.max_model_len={max_model_len}",
         "actor_rollout_ref.rollout.log_prob_micro_batch_size=4",
         f"actor_rollout_ref.rollout.tensor_model_parallel_size={tensor_parallel_size}",
         f"actor_rollout_ref.rollout.gpu_memory_utilization={gpu_memory_utilization}",
         "actor_rollout_ref.ref.log_prob_micro_batch_size=4",
-        f"algorithm.kl_ctrl.kl_coef={kl_coef}",
         f"trainer.logger={logger_config}",
         "trainer.default_hdfs_dir=null",
         f"trainer.default_local_dir={checkpoints_dir}",
@@ -1029,9 +1058,9 @@ def train_rl(
         f"trainer.max_actor_ckpt_to_keep={max_ckpt_to_keep}",
         f"trainer.project_name={project_name}",
         f"trainer.experiment_name={experiment_name}",
-        f"trainer.total_training_steps={total_steps}",
         f"trainer.rollout_data_dir={rollouts_dir}",
     ]
+    cmd += [f"+method.name={rl_method}"] if rl_method else method_settings
 
     # Resume into this run's own wandb run rather than forking a new one. Read
     # by the vendored verl tracking.Tracking; harmless when wandb is off.
@@ -1080,15 +1109,6 @@ def train_rl(
     # hint exchanges instead of closing and reopening it around each one.
     if method is not None and method.nested_request:
         cmd.append("+actor_rollout_ref.rollout.nested_request=True")
-    if force_answer is not None:
-        cmd.append(f"actor_rollout_ref.rollout.think_budget={force_answer.think_tokens}")
-        cmd.append(f"actor_rollout_ref.rollout.answer_budget={force_answer.answer_tokens}")
-
-    # Add reward kwargs if specified in method config
-    # Use + prefix to add new config keys
-    if reward_kwargs:
-        for key, value in reward_kwargs.items():
-            cmd.append(f"+custom_reward_function.reward_kwargs.{key}={value}")
 
     if task.rl_reward_manager is not None:
         cmd.append(f"reward_model.reward_manager={task.rl_reward_manager}")
@@ -1101,6 +1121,8 @@ def train_rl(
     env = os.environ.copy()
     env["HYDRA_FULL_ERROR"] = "1"
     env["VLLM_ATTENTION_BACKEND"] = "XFORMERS"
+    # This checkout's verl and recipes, not whichever one the editable install points at.
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(repo_root / "verl"), env.get("PYTHONPATH")) if p)
 
     print(f"Running verl training...")
     print(f"Command: {' '.join(cmd[:5])}...")
@@ -1291,7 +1313,7 @@ def convert_checkpoint(
 
     # Build command
     cmd = [
-        "python3", str(merger_script),
+        sys.executable, str(merger_script),
         "merge",
         "--backend", backend,
         "--local_dir", str(checkpoint_path),
