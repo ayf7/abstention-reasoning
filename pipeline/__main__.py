@@ -285,7 +285,7 @@ def cmd_evaluate_runtime(args):
     """Compare correct leetcode answers with gold on the runtime tests."""
     commands.evaluate_runtime(
         results_path=Path(args.results),
-        data_name=args.data_name,
+        data_name=args.task,
         output_path=Path(args.output) if args.output else None,
         workers=args.workers,
     )
@@ -656,7 +656,7 @@ def main():
 
     p = subparsers.add_parser("evaluate_runtime", help="Compare correct leetcode answers with gold on the runtime tests")
     p.add_argument("--results", required=True, help="Results file from evaluate")
-    p.add_argument("--data-name", default="leetcode_o2", help="Data directory holding runtime_tests.json (default: leetcode_o2)")
+    p.add_argument("--task", required=True, help="Task whose data directory holds runtime_tests.json (leetcode_o2, leetcode_o3)")
     p.add_argument("--output", help="Output path (default: {results}_runtime.json)")
     p.add_argument("--workers", type=int, default=8, help="Answers evaluated at once (default: 8)")
     p.set_defaults(func=cmd_evaluate_runtime)

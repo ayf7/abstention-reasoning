@@ -45,6 +45,13 @@ EXTERNAL_MODELS_ROOT = (
 )
 
 
+def task_code_dir(task_name: str) -> Path:
+    """pipeline/tasks/<package> for a task name; dataset variants (leetcode_o3) share their task's package."""
+    from pipeline.tasks import get_task
+
+    return TASKS_ROOT / get_task(task_name).name
+
+
 def resolve_data_name(task_name: str, data_name: str | None = None) -> str:
     """data_name falls back to task_name when not given explicitly."""
     return data_name or task_name
@@ -166,7 +173,7 @@ class Method:
 
     def get_template_path(self, task_name: str, split: str) -> Path:
         """Get the template path for a given split."""
-        return TASKS_ROOT / task_name / "templates" / self.template_variant / f"{split}.txt"
+        return task_code_dir(task_name) / "templates" / self.template_variant / f"{split}.txt"
 
     def load_template(self, task_name: str, split: str) -> str:
         """Load the template content for a given split."""

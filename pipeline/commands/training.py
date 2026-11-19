@@ -932,10 +932,11 @@ def train_rl(
 
     # Default reward function path
     if reward_function_path is None:
-        reward_function_path = repo_root / f"verl/recipe/{task_name}/reward_function.py"
+        recipe = get_task(task_name).name  # dataset variants share their task's recipe
+        reward_function_path = repo_root / f"verl/recipe/{recipe}/reward_function.py"
         if not reward_function_path.exists():
             raise FileNotFoundError(
-                f"Reward function not found at verl/recipe/{task_name}/. "
+                f"Reward function not found at verl/recipe/{recipe}/. "
                 f"Please provide --reward-function."
             )
 

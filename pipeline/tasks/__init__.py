@@ -19,6 +19,10 @@ def _register_tasks():
     TASKS["math"] = MathTask
     TASKS["code_output"] = CodeOutputTask
     TASKS["leetcode"] = LeetCodeTask
+    # A dataset variant is a task name of its own: the same class (code, templates,
+    # verifier, reward), with its own data/, models/ and configs/methods/ directories.
+    TASKS["leetcode_o2"] = LeetCodeTask
+    TASKS["leetcode_o3"] = LeetCodeTask
 
 
 def get_task(name: str) -> "BaseTask":

@@ -5,7 +5,6 @@ rl_method: method_b
 multi_turn: true
 mask_response_tokens: true
 # As math/method_b: no canned lead-in before a forced request, and the request
-# lives inside the think block. Use with --data-name leetcode_o2 (the prompt states
-# gold's time complexity).
+# lives inside the think block. The prompt states gold's time complexity.
 hint_transition: false
 nested_request: true

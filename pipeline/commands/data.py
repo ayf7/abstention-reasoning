@@ -14,7 +14,7 @@ HINT_LEVELS_PER_PROBLEM = 2
 HINT_LEVEL_DECAY = 0.7
 
 from pipeline.core.io import load_json, save_json, save_parquet
-from pipeline.core.method import TASKS_ROOT, Method, get_primitives_path, partition_path, resolve_data_name
+from pipeline.core.method import Method, task_code_dir, get_primitives_path, partition_path, resolve_data_name
 from pipeline.tasks import get_task
 
 
@@ -342,10 +342,10 @@ def _create_prompts_single(
         # the family name is the split name up to its first underscore.
         template_split = split_name.split("_")[0]
         if template_variant:
-            template_path = TASKS_ROOT / task_name / "templates" / template_variant / f"{template_split}.txt"
+            template_path = task_code_dir(task_name) / "templates" / template_variant / f"{template_split}.txt"
         else:
             # Legacy fallback (no variant subdirectory)
-            template_path = TASKS_ROOT / task_name / "templates" / f"{template_split}.txt"
+            template_path = task_code_dir(task_name) / "templates" / f"{template_split}.txt"
 
         if not template_path.exists():
             raise FileNotFoundError(
@@ -949,9 +949,9 @@ def create_ood_prompts(
     # Load template (always use eval template)
     template_variant = method.template_variant if method else None
     if template_variant:
-        template_path = TASKS_ROOT / task_name / "templates" / template_variant / "eval.txt"
+        template_path = task_code_dir(task_name) / "templates" / template_variant / "eval.txt"
     else:
-        template_path = TASKS_ROOT / task_name / "templates" / "eval.txt"
+        template_path = task_code_dir(task_name) / "templates" / "eval.txt"
 
     if not template_path.exists():
         raise FileNotFoundError(f"Template not found: {template_path}")

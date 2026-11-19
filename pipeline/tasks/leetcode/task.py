@@ -705,7 +705,7 @@ class LeetCodeTask(BaseTask):
 
     def format_prompt(self, primitive: dict, template: str, include_assistant_prefix: bool = True) -> list[dict]:
         if "{runtime}" in template and "complexity" not in primitive:
-            raise ValueError(f"Problem {primitive['index']} has no complexity label; this template needs --data-name leetcode_o2")
+            raise ValueError(f"Problem {primitive['index']} has no complexity label; this template needs --task leetcode_o2 or leetcode_o3")
         content = template
         for key, value in self._prompt_fields(primitive).items():
             content = content.replace(f"{{{key}}}", value)
