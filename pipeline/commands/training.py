@@ -522,7 +522,7 @@ def train_sft(
     )
 
     # Initialize wandb if enabled
-    if report_to == "wandb":
+    if report_to == "wandb" and training_args.process_index == 0:
         import wandb
         wandb.init(project=project_name, name=experiment_name, reinit=True)
 
@@ -538,7 +538,11 @@ def train_sft(
 
     trainer.train()
 
-    return _finalize_training_run(trainer, tokenizer, output_path, has_eval)
+    trainer.accelerator.wait_for_everyone()
+    if trainer.accelerator.is_main_process:
+        _finalize_training_run(trainer, tokenizer, output_path, has_eval)
+    trainer.accelerator.wait_for_everyone()
+    return output_path
 
 
 def train_classifier(

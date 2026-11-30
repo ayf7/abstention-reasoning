@@ -696,14 +696,22 @@ def _single_problem_trace(generation: str) -> tuple[str, str] | None:
     return reasoning, answer
 
 
-def stitched_composed_generation(traces: list[tuple[str, str]]) -> str:
+def stitched_composed_generation(
+    traces: list[tuple[str, str]],
+    hinted_solutions: dict[int, str] | None = None,
+) -> str:
     """One composed generation from K single-problem (reasoning, answer) traces.
 
     It continues the assistant prefill, so it starts inside the think block:
     each subpart's reasoning under a `Subpart i:` header (the prompt's own
     labels), one </think>, then the K numbered answer tags.
     """
-    body = "\n\n".join(f"Subpart {i}: {reasoning}" for i, (reasoning, _) in enumerate(traces, start=1))
+    hinted_solutions = hinted_solutions or {}
+    body = "\n\n".join(
+        f"For subpart {i}, the expert tells me that the solution is {hinted_solutions[i]}"
+        if i in hinted_solutions else f"Subpart {i}: {reasoning}"
+        for i, (reasoning, _) in enumerate(traces, start=1)
+    )
     answers = "\n".join(f"<answer_{i}> {answer} </answer_{i}>" for i, (_, answer) in enumerate(traces, start=1))
     return f"\n\n{body}\n</think>\n\n{answers}"
 
@@ -723,25 +731,20 @@ def stitch_composed_sft(
 
     source_path is a single-problem `generate` output on the same split (e.g.
     --method baseline --sample-strategy random_correct). Every correct, cleanly
-    formatted trace is matched to its partition problem; the solved problems are
-    then grouped into K-groups exactly like create_prompts does, once per round
-    with seed + round, so each solved problem appears in up to `rounds`
-    datapoints (repeated groups are skipped). Prompts are rendered as
-    create_prompts would; targets come from stitched_composed_generation and
-    are re-graded, so every kept record is correct by construction.
+    formatted trace is matched to its partition problem. Existing create_prompts
+    datapoints are preserved, including their groups, order, and indices. A
+    datapoint is kept only if every subpart has a usable correct baseline trace.
+    Targets are re-graded, so every kept record is correct by construction.
 
     Only methods without subpart requests: a stitched trace never asks for a hint.
-    method_ac_composed instead consumes its existing create_prompts datapoints,
-    preserving their groups and hint subsets. It writes one example per eligible
-    datapoint and skips any whose subparts lack correct unaided source traces.
+    For method_ac_composed, hinted subparts acknowledge the prompt's expert
+    solutions instead of repeating unaided reasoning. Unhinted subparts use
+    baseline reasoning. `rounds` must be 1; `seed` is retained for compatibility
+    but does not change the existing prompt datapoints.
     """
     from pipeline.core.composed import (
         ComposedTask,
-        build_composed_fields,
         check_composed_task,
-        group_disjoint,
-        load_subproblem_template,
-        render_fields,
     )
 
     data_name = resolve_data_name(task_name, data_name)
@@ -750,25 +753,21 @@ def stitch_composed_sft(
     method.set_compose_k(compose_k)
     if not method.composed or method.subpart_requests:
         raise ValueError(f"stitch_composed_sft needs a composed method without subpart requests, got {method_name}")
-    if rounds < 1:
-        raise ValueError(f"rounds must be >= 1, got {rounds}")
+    if rounds != 1:
+        raise ValueError(f"{method.name} uses fixed prompt datapoints and requires --rounds 1")
     fixed_hints = method.name == "method_ac_composed"
-    if fixed_hints and rounds != 1:
-        raise ValueError("method_ac_composed uses fixed prompt datapoints and requires --rounds 1")
     task = get_task(task_name)
-    prompt_records = None
-    if fixed_hints:
-        prompts_path = method.formatted_path(data_name, split_name)
-        try:
-            prompt_records = load_prompts(
-                prompts_path, template=method.load_template(task_name, split_name.split("_")[0]),
-                system_message=getattr(task, "system_message", None),
-            )
-        except FileNotFoundError as exc:
-            raise FileNotFoundError(
-                f"No composed prompts at {prompts_path}. Run create_prompts for "
-                f"{method_name} --compose-k {compose_k} --split {split_name} first."
-            ) from exc
+    prompts_path = method.formatted_path(data_name, split_name)
+    try:
+        prompt_records = load_prompts(
+            prompts_path, template=method.load_template(task_name, split_name.split("_")[0]),
+            system_message=getattr(task, "system_message", None),
+        )
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"No composed prompts at {prompts_path}. Run create_prompts for "
+            f"{method_name} --compose-k {compose_k} --split {split_name} first."
+        ) from exc
     k = method.compose_k
 
     problems = load_json(partition_path(data_name, split_name))
@@ -808,24 +807,6 @@ def stitch_composed_sft(
         traces.setdefault(problem["index"], (trace, rec))
 
     solved = [p for p in problems if p["index"] in traces]
-    if prompt_records is None:
-        groups, seen = [], set()
-        for r in range(rounds):
-            for group in group_disjoint(solved, k, seed + r):
-                key = frozenset(p["index"] for p in group)
-                if key not in seen:
-                    seen.add(key)
-                    groups.append(group)
-        subproblem_template = load_subproblem_template(task_name, method.template_variant)
-        template = method.load_template(task_name, split_name.split("_")[0])
-        system_message = getattr(task, "system_message", None)
-        assistant_prefix = getattr(task, "assistant_prefix", None)
-        prompt_records = []
-        for group in groups:
-            record = _composed_base_record(task, task_name, method, group, len(prompt_records), split_name)
-            fields = build_composed_fields(group, subproblem_template)
-            record["prompt"] = _composed_messages(system_message, render_fields(template, fields), assistant_prefix)
-            prompt_records.append(record)
     composed_task = ComposedTask(task)
 
     records = []
@@ -835,13 +816,19 @@ def stitch_composed_sft(
         if any(i not in traces for i in indices):
             missing_traces += 1
             continue
-        generation = stitched_composed_generation([traces[i][0] for i in indices])
+        hinted_solutions = {}
+        if fixed_hints and record["hinted_subparts"]:
+            parts = re.split(r"(?:^|\n\n)Solution to Subpart (\d+):\n", record["hint_sequence"])
+            hinted_solutions = {
+                int(i): solution.strip() for i, solution in zip(parts[1::2], parts[2::2])
+            }
+            if set(hinted_solutions) != set(record["hinted_subparts"]):
+                raise ValueError(f"Prompt {record['index']}: hint_sequence does not match hinted_subparts")
+        generation = stitched_composed_generation([traces[i][0] for i in indices], hinted_solutions)
         correct, metadata = composed_task.check_correctness(record["ground_truth"], generation)
         if not correct:
             counts["regrade_failed"] += 1
             continue
-        if not fixed_hints:
-            record["index"] = len(records)
         sources = [traces[i][1] for i in indices]
         record.update({
             "generation": generation,
@@ -861,8 +848,7 @@ def stitch_composed_sft(
           f"{counts['regrade_failed']} failing re-grade")
     print(f"{len(solved)}/{len(problems)} problems solved; {rounds} round(s) -> "
           f"{len(records)} stitched K={k} datapoints saved to {output_path}")
-    if fixed_hints:
-        print(f"Skipped {missing_traces} fixed prompt datapoints missing correct source traces")
+    print(f"Skipped {missing_traces} fixed prompt datapoints missing correct source traces")
     return output_path
 
 
@@ -1001,6 +987,8 @@ def _create_verification_data_method_a(
     output_path: Path | None,
     method_name: str,
     num_samples: int,
+    source_prompts_path: Path | None = None,
+    source_template: str | None = None,
 ) -> Path:
     """Build one predictor SFT example per solver rollout.
 
@@ -1021,6 +1009,7 @@ def _create_verification_data_method_a(
     if isinstance(generations, dict) and "details" in generations:
         generations = generations["details"]
 
+    source_prompts = None
     records = []
     positives = 0
     for source in generations:
@@ -1071,6 +1060,19 @@ def _create_verification_data_method_a(
 
         hint_sequence = source.get("hint_sequence")
         ground_truth = source.get("ground_truth")
+        if hint_sequence is None and source_prompts_path is not None:
+            if source_prompts is None:
+                prompts = load_prompts(source_prompts_path, template=source_template)
+                source_prompts = {prompt["index"]: prompt for prompt in prompts}
+                if len(source_prompts) != len(prompts):
+                    raise ValueError("Cannot recover hint sequences: duplicate prompt indices")
+            original = source_prompts.get(index)
+            if original is None or any(
+                original.get(key) != source.get(key)
+                for key in ("source_index", "hint_level", "ground_truth", "split")
+            ):
+                raise ValueError(f"Index {index}: original prompt metadata does not match solver result")
+            hint_sequence = original.get("hint_sequence")
         if hint_sequence is None:
             raise ValueError(f"Index {index}: missing hint_sequence")
         if not isinstance(ground_truth, dict):
@@ -1229,6 +1231,11 @@ def create_verification_data(
             output_path=output_path,
             method_name=method_name,
             num_samples=num_samples,
+            source_prompts_path=(
+                solver_method.formatted_path(resolved_data_name, solver_split)
+                if run_solver else None
+            ),
+            source_template=solver_method.load_template(task_name, "rl") if run_solver else None,
         )
     else:
         raise ValueError(f"Unsupported method_name: {method_name!r}")

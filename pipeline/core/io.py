@@ -203,6 +203,8 @@ def load_prompts(
         if assistant_prefix:
             messages.append({"role": "assistant", "content": assistant_prefix})
 
+        if "hint_sequence" in primitive and "hint_sequence" not in record:
+            record["hint_sequence"] = primitive["hint_sequence"]
         rendered.append({
             **{k: v for k, v in record.items() if k != "primitive"},
             "prompt": messages,
