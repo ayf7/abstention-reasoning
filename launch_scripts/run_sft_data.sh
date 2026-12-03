@@ -6,11 +6,12 @@
 # MODE=hints: the original method_b (hint mix) + method_ac SFT data.
 # MODE=composed_hints: method_b_composed (K subparts, <request>i</request> serves subpart i's
 #   full solution). A no-hint probe ranks difficulty and per-subpart pass rates; forced requests
-#   name the hardest subparts first. Malformed generations (bad/repeated ids, exhausted pool,
+#   name the hardest subparts first, once the model is reasoning about that subpart.
+#   Malformed generations (bad/repeated ids, exhausted pool,
 #   broken grammar) are dropped. HINT_MIX keys must be 0..K.
 # MODE=composed_stitched: baseline_composed SFT data stitched from correct single-problem
-#   traces (baseline prompts, NUM_SAMPLES samples, 2048 tokens). Solved problems are grouped
-#   into K-groups STITCH_ROUNDS times, so each appears in up to that many datapoints.
+#   traces (baseline prompts, NUM_SAMPLES samples, 2048 tokens). Existing composed groups
+#   are preserved; a group is kept only when every subpart has a usable correct trace.
 #   Output: {split}__baseline_composed__k{K}__stitched.json (train with SFT_DATA_DESC=stitched).
 #   DP=<n> sets --data-parallel-size for generation.
 set -euo pipefail
@@ -66,10 +67,20 @@ elif [ "$MODE" = "composed_stitched" ]; then
     exit 1
   fi
   NUM_SAMPLES="${NUM_SAMPLES:-8}"
-  STITCH_ROUNDS="${STITCH_ROUNDS:-2}"
+  STITCH_ROUNDS="${STITCH_ROUNDS:-1}"
+  if [[ "${STITCH_ROUNDS}" != "1" ]]; then
+    echo "Fixed composed prompt datapoints require STITCH_ROUNDS=1." >&2
+    exit 1
+  fi
 
   for SPLIT in sft_train sft_val; do
-    if [ ! -f "data/${DATA_NAME}/problems_with_format/${SPLIT}__baseline.json" ]; then
+    if [[ ! -f "data/${DATA_NAME}/problems_with_format/${SPLIT}__baseline_composed__k${COMPOSE_K}.json" ]] &&
+       ! compgen -G "data/${DATA_NAME}/problems_with_format/${SPLIT}__baseline_composed__k${COMPOSE_K}.shard*.json" > /dev/null; then
+      python -m pipeline create_prompts --task "${TASK}" --method baseline_composed \
+        --compose-k "${COMPOSE_K}" --split "${SPLIT}" --data-name "${DATA_NAME}"
+    fi
+    if [[ ! -f "data/${DATA_NAME}/problems_with_format/${SPLIT}__baseline.json" ]] &&
+       ! compgen -G "data/${DATA_NAME}/problems_with_format/${SPLIT}__baseline.shard*.json" > /dev/null; then
       python -m pipeline create_prompts --task "${TASK}" --method baseline --split "${SPLIT}" \
         --data-name "${DATA_NAME}"
     fi

@@ -194,17 +194,84 @@ class _HintPool:
         self.given.add(sid)
         return self.hints[sid - 1]
 
-    def force(self) -> tuple[str, str]:
+    def force_targets(self, n: int) -> list[int]:
+        """The next n subparts forced requests may name: force_order first
+        (hardest first), then the remaining ids in order."""
+        avail = [i for i in range(1, min(self.subparts, len(self.hints)) + 1) if i not in self.given]
+        ordered = [i for i in self.force_order if i in avail]
+        ordered += [i for i in avail if i not in ordered]
+        return ordered[:max(n, 0)]
+
+    def force(self, sid: int | None = None) -> tuple[str, str]:
         """(request tag, hint) for a forced request. Caller checks has_more()."""
         if not self.subparts:
             self.last += 1
             return "<request></request>", self.hints[self.last]
-        avail = range(1, min(self.subparts, len(self.hints)) + 1)
-        sid = next((i for i in self.force_order if i in avail and i not in self.given), None)
         if sid is None:
-            sid = next(i for i in avail if i not in self.given)
+            sid = self.force_targets(1)[0]
         self.given.add(sid)
         return f"<request>{sid}</request>", self.hints[sid - 1]
+
+
+_SUBPART_MENTION_RE = re.compile(r"\bsub-?part\s*(\d+)", re.IGNORECASE)
+# Tokens per generation call while waiting for the model to reach a subpart
+# that is owed a forced request.
+_SUBPART_FORCE_CHUNK = 256
+
+
+def _subpart_request_cut(tail: str, targets: list[int], extra: int) -> tuple[int, int] | None:
+    """Where a forced request for one of `targets` can go in the current turn.
+
+    Returns (cut, sid): tail[:cut] ends `extra` complete sentences after the
+    sentence that mentions Subpart sid, with no other subpart mentioned in
+    between, so the request follows reasoning about that very subpart. None
+    until the model has written that much.
+    """
+    mentions = list(_SUBPART_MENTION_RE.finditer(tail))
+    for m in mentions:
+        sid = int(m.group(1))
+        if sid not in targets:
+            continue
+        kept, complete = _keep_first_sentences(tail[m.start():], 1 + extra)
+        if not complete:
+            continue
+        cut = m.start() + len(kept)
+        if any(int(o.group(1)) != sid for o in mentions if m.start() < o.start() < cut):
+            continue
+        return cut, sid
+    return None
+
+
+def _align_subpart_request(text: str, pool: "_HintPool") -> str:
+    """Point a model-written trailing <request>i</request> at the subpart the
+    current turn is reasoning about, when that differs from i and its solution
+    has not been given yet."""
+    m = re.search(r"<request>(\d+)</request>\s*$", text)
+    if not m:
+        return text
+    start = text.rfind("</response>", 0, m.start())
+    turn = text[start + len("</response>") if start >= 0 else 0:m.start()]
+    mentions = _SUBPART_MENTION_RE.findall(turn)
+    if not mentions:
+        return text
+    sid = int(mentions[-1])
+    if sid == int(m.group(1)) or sid not in pool.force_targets(pool.subparts):
+        return text
+    return text[:m.start()] + f"<request>{sid}</request>" + text[m.end():]
+
+
+def _strip_think_close(text: str, answer_open: str) -> str:
+    """Drop a trailing </think> (and any answer after it), then back up to the
+    last complete sentence."""
+    for tag in (answer_open, "</think>"):
+        pos = text.rfind(tag)
+        if pos >= 0:
+            text = text[:pos]
+    text = text.rstrip()
+    if text and text[-1] not in ".!?:":
+        cut = max(text.rfind(". ") + 1, text.rfind("\n\n"))
+        text = text[:cut].rstrip() if cut > 0 else ""
+    return text
 
 
 DEFAULT_STOP_STRINGS = ["</answer>"]
@@ -1554,6 +1621,17 @@ class AsyncGenerator(_SamplingParams):
 
             prompt_force = force_hints_per[idx]
             force_rng = _random.Random(42 + idx)
+            subpart_mode = bool(self.config.subpart_requests)
+            force_extra = force_rng.randint(1, 3)
+            lead_in_end = None
+
+            def continue_with(text: str) -> list[dict]:
+                msgs = copy.deepcopy(prompts[idx])
+                if msgs and msgs[-1]["role"] == "assistant":
+                    msgs[-1]["content"] += text
+                else:
+                    msgs.append({"role": "assistant", "content": text})
+                return msgs
 
             while True:
                 model_tokens = _count_model_tokens(accumulated_text, tokenizer)
@@ -1563,6 +1641,83 @@ class AsyncGenerator(_SamplingParams):
                     break
 
                 needs_forcing = prompt_force > 0 and num_hints_used < prompt_force and pool.has_more()
+
+                if needs_forcing and subpart_mode:
+                    # Composed subpart requests: a forced request names the subpart
+                    # the model is reasoning about. Generate in chunks until the
+                    # model has written a few sentences on a subpart still owed a
+                    # hint (hardest first), then request exactly that subpart.
+                    targets = pool.force_targets(prompt_force - num_hints_used)
+                    params = self._sampling_params(
+                        temperature=self.config.temperature,
+                        top_p=self.config.top_p,
+                        max_tokens=min(_SUBPART_FORCE_CHUNK, remaining),
+                        n=1,
+                        stop=[request_tag, think_tag, answer_tag],
+                        include_stop_str_in_output=True,
+                        seed=self.config.seed,
+                    )
+                    formatted = self._format_prompt(messages, tokenizer)
+                    request_id = f"req_{idx}_{turns}_{uuid.uuid4().hex[:8]}"
+                    final_output = None
+                    async for output in engine.generate(formatted, params, request_id):
+                        if output.finished:
+                            final_output = output
+                            break
+                    if final_output is None:
+                        finish_reason = "error"
+                        break
+                    generated_text = final_output.outputs[0].text
+                    turns += 1
+                    accumulated_text += generated_text
+
+                    if request_tag in generated_text:
+                        accumulated_text = _align_subpart_request(accumulated_text, pool)
+                        hint_text = pool.serve(accumulated_text)
+                        num_hints_used += 1
+                        accumulated_text += _hint_injection(
+                            hint_text if hint_text is not None else "No more hints available.",
+                            self.config.nested_request)
+                        lead_in_end = None
+                        messages = continue_with(accumulated_text)
+                        continue
+
+                    resp = accumulated_text.rfind("</response>")
+                    split = resp + len("</response>") if resp >= 0 else 0
+                    head, tail = accumulated_text[:split], accumulated_text[split:]
+                    found = _subpart_request_cut(tail, targets, force_extra)
+                    ended = (think_tag in generated_text or answer_tag in generated_text
+                             or final_output.outputs[0].finish_reason == "stop")
+                    if found is None and not ended:
+                        messages = continue_with(accumulated_text)
+                        continue
+
+                    if found is not None:
+                        cut, sid = found
+                        accumulated_text = head + tail[:cut].rstrip()
+                    elif lead_in_end is None:
+                        # Finished without reaching an owed subpart: steer it there
+                        # and let it reason before the request.
+                        accumulated_text = _close_think_for_request(
+                            accumulated_text, None, nested=self.config.nested_request,
+                            answer_open=answer_open)
+                        accumulated_text += f"\n\nNow let me work on Subpart {targets[0]}."
+                        lead_in_end = len(accumulated_text)
+                        messages = continue_with(accumulated_text)
+                        continue
+                    else:
+                        # It closed again right after the lead-in: request there.
+                        sid = targets[0]
+                        accumulated_text = (accumulated_text[:lead_in_end] + _strip_think_close(
+                            accumulated_text[lead_in_end:], answer_open)).rstrip()
+                    request, hint = pool.force(sid)
+                    num_hints_used += 1
+                    accumulated_text += "\n" + request + _hint_injection(hint, self.config.nested_request)
+                    force_extra = force_rng.randint(1, 3)
+                    lead_in_end = None
+                    messages = continue_with(accumulated_text)
+                    continue
+
                 turn_request_tag = request_tag
                 if needs_forcing:
                     cap = force_rng.randint(force_hint_token_range[0], force_hint_token_range[1])
@@ -1677,6 +1832,9 @@ class AsyncGenerator(_SamplingParams):
                         continue
 
                 if turn_request_tag in generated_text:
+                    if subpart_mode:
+                        accumulated_text = _align_subpart_request(accumulated_text, pool)
+                        generated_text = accumulated_text
                     hint_text = pool.serve(generated_text)
                     num_hints_used += 1
                     hint_response = _hint_injection(

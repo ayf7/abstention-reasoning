@@ -160,10 +160,12 @@ python -m pipeline stitch_composed_sft --task countdown --method method_ac_compo
   --data-name countdown
 ```
 
-Unlike baseline stitching, this consumes the **existing prompt datapoints**:
-it preserves their groups, order, and hint subsets, stitches correct unaided
-traces for their exact source problems, and skips datapoints missing a usable
-trace. It writes one example per eligible datapoint and requires `--rounds 1`.
+Like baseline stitching, this consumes the **existing prompt datapoints**:
+it preserves their groups, order, and hint subsets, and skips datapoints unless
+every subpart has a usable correct unaided baseline trace, even hinted subparts.
+For hinted subparts, the target says "For subpart x, the expert tells me that
+the solution is [solution]" using the provided solution; unhinted subparts use
+their baseline reasoning. It writes one example per eligible datapoint and requires `--rounds 1`.
 The output has the `__stitched.json` suffix.
 
 `bash launch_scripts/run_sft_data_composer_ac.sh countdown 2` prepares both SFT
@@ -218,6 +220,89 @@ env:
 The existing launcher substitutes `__MODEL__`. Push the scripts/configuration
 first (pod initialization clones the repository), then run
 `bash launch_scripts/launch_train_jobs.sh`.
+
+### Composed baseline: K problems per datapoint
+
+`baseline_composed` (countdown and math only) reads the existing partitions,
+shuffles each with `--seed`, and groups problems into disjoint K-problem groups
+without replacement. A remainder of fewer than K problems is dropped. The prompt
+lists `Subpart 1..K` and asks for `<answer_1> ... </answer_1>` through
+`<answer_K> ... </answer_K>`. `--compose-k` is required and is included in
+artifact names, e.g. `eval__baseline_composed__k3.json` and results
+`evals/eval_k3.json`.
+
+```bash
+python -m pipeline create_prompts --task countdown --method baseline_composed --compose-k 3 --split all
+python -m pipeline evaluate --task countdown --method baseline_composed --compose-k 3 \
+    --model models/countdown/baseline_rl/qwen2.5-1.5b/model --split eval --async
+```
+
+Each subpart is graded by the base task's checker. `correct` means all K
+subparts are correct. Evaluation also reports per-subpart accuracy, accuracy by
+position, and the distribution of correctly solved subparts.
+
+`train_sft` and `train_rl` also take `--compose-k`. Under RL, any method with
+`composed: true` routes its reward through `verl/recipe/shared/composed_reward.py`.
+That wrapper splits the answer block after the final `</think>` into K
+single-`<answer>` responses and scores each with the method's normal reward
+function, so structure checks and hint penalties carry over unchanged. The
+reward is the minimum over subparts by default; pass
+`--reward-kwargs compose_aggregate=mean` for partial credit.
+`launch_scripts/run_train_composer.sh` runs SFT then RL.
+
+SFT data can also be **stitched** from single-problem traces. Generating the
+composed prompts directly keeps a datapoint only if one sample solves all K
+subparts, which leaves little data on hard tasks (countdown: 113 of 676 at K=2).
+`stitch_composed_sft` instead takes correct single-problem generations on the
+same split, preserves the existing `create_prompts` groups, and keeps only groups
+where every subpart has a usable correct trace (`--rounds` must be 1). It writes
+each subpart's reasoning under a `Subpart i:` header in one think block,
+followed by the K answer tags. Prompts match `create_prompts`; every target is
+re-graded. It supports methods without subpart requests only, such as
+`baseline_composed`.
+
+```bash
+python -m pipeline generate --task countdown --method baseline --split sft_train --async \
+    --model Qwen/Qwen3-14B --num-samples 8 --sample-strategy random_correct \
+    --output data/countdown/.scratch/sft_train__baseline__correct8.json
+python -m pipeline create_prompts --task countdown --method baseline_composed \
+    --compose-k 2 --split sft_train
+python -m pipeline stitch_composed_sft --task countdown --compose-k 2 --split sft_train \
+    --source data/countdown/.scratch/sft_train__baseline__correct8.json
+# -> data/countdown/sft_datasets/sft_train__baseline_composed__k2__stitched.json
+```
+
+`MODE=composed_stitched bash launch_scripts/run_sft_data.sh <task>` does both
+steps for sft_train and sft_val. `SFT_DATA_DESC=stitched bash
+launch_scripts/run_train_composer.sh ...` trains on those files, with run id
+`<model>-k<K>-stitched`.
+
+`method_b_composed` (countdown and math) adds hints to composed datapoints.
+There is one hint per subpart, that subpart's complete solution: for math all of
+its `hint_exprs` joined, for countdown its last `hint_expr` (the full
+expression). The model asks for one with `<request>i</request>` inside its think
+block. Ids outside 1..K make the rollout malformed. Asking again for a subpart
+already served returns `No more hints available.` and counts as an exhausted
+request. `max_hints` is set to K. The reward is the minimum over subparts first,
+then the hint penalty for the total number of hints used, e.g. `1 - 0.1 * hints`
+when all K subparts are correct.
+
+SFT data (`MODE=composed_hints`) comes from a no-hint probe on the same prompts,
+which gives all-K and per-subpart pass rates. `--hint-mix` (keys 0..K) then
+assigns hint counts, and forced requests name the subparts the probe solved
+least often. A forced request for subpart s is inserted only after the model
+has written 1-3 sentences on "Subpart s" (no other subpart mentioned in
+between); if it finishes without reaching s, "Now let me work on Subpart s."
+is appended first. A model-written request is re-pointed at the subpart it is
+reasoning about. Generation and SFT keep only correct, strictly well-formed
+samples. A request other than a bare id 1..K, a repeated subpart, an exhausted
+response, a bad answer block or a grammar violation drops the sample. Generate
+and evaluate need `--async`; evaluate reports hint and malformed rates.
+
+```bash
+MODE=composed_hints bash launch_scripts/run_sft_data.sh math Qwen/Qwen3-14B 2
+METHOD=method_b_composed bash launch_scripts/run_train_composer.sh math qwen2.5-3b Qwen/Qwen2.5-3B math_o3 2
+```
 
 ## Commands
 
