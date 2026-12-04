@@ -77,6 +77,33 @@ def _compute_response_info(batch: DataProto) -> Dict[str, Any]:
     )
 
 
+def accuracy_by_hint_level(correct, hint_level, variant, prefix: str) -> Dict[str, float]:
+    """Per-rollout accuracy by supplied hint level and task-defined variant."""
+    correct_arr = np.asarray(correct, dtype=bool)
+    levels = np.asarray(hint_level)
+    variants = np.asarray([str(value).lower() for value in variant])
+    if correct_arr.ndim != 1 or levels.shape != correct_arr.shape or variants.shape != correct_arr.shape:
+        raise ValueError("correct, hint_level and variant must be matching one-dimensional arrays")
+    if any(
+        isinstance(level, (bool, np.bool_)) or not isinstance(level, (int, np.integer)) or level < 0
+        for level in levels
+    ):
+        raise ValueError("Prompt hint_level values must be non-negative integers")
+
+    metrics = {}
+    groups = [(prefix, np.ones(len(correct_arr), dtype=bool))]
+    groups.extend((f"{prefix}/{name}", variants == name) for name in sorted(set(variants)))
+    for name, group in groups:
+        if not group.any():
+            continue
+        metrics[f"{name}/overall"] = float(correct_arr[group].mean())
+        for level in sorted(set(levels[group])):
+            mask = group & (levels == level)
+            label = "1_hint" if level == 1 else f"{level}_hints"
+            metrics[f"{name}/{label}"] = float(correct_arr[mask].mean())
+    return metrics
+
+
 def compute_hint_metrics(num_hints, correct=None) -> Dict[str, Any]:
     """Summarize hint usage and precision, omitting precision for empty buckets."""
     hints = np.asarray(num_hints, dtype=np.int64)
@@ -332,6 +359,16 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> Dict[str,
         total_samples = len(correct_arr)
 
         metrics["accuracy/overall"] = float(correct_arr.mean()) if total_samples > 0 else 0
+
+        if "hint_level" in batch.non_tensor_batch and "variant" in batch.non_tensor_batch:
+            metrics.update(
+                accuracy_by_hint_level(
+                    correct,
+                    batch.non_tensor_batch["hint_level"],
+                    batch.non_tensor_batch["variant"],
+                    "accuracy",
+                )
+            )
 
     # Abstention metrics
     if abstained is not None:

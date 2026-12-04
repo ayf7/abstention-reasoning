@@ -33,6 +33,8 @@ many mix task support with unrelated generation/training refactors.
 - Existing external verifier sockets are respected; internally launched RL
   services restore CPU affinity and clean up their temporary directory.
 - Focused integration/regression tests and `docs/leetcode_verifier.md`.
+- Task-independent training/validation accuracy grouped by supplied prompt
+  hint level and task variant (details in step 3 below).
 
 The task-side runtime/testing helpers are present, but the dataset-building
 scripts and `evaluate_runtime` command are not yet integrated.
@@ -89,13 +91,23 @@ Port `evaluate_runtime` from `pipeline/commands/inference.py`, its export in
 Reuse the already imported LeetCode runtime helpers. Test verdict filtering,
 gold comparisons, and output paths with small code fixtures.
 
-### 3. Additional metrics
+### 3. Additional metrics (integrated)
 
-Port accuracy grouped by prompt hint level and difficulty from
-`verl/verl/trainer/ppo/metric_utils.py` and validation aggregation in
-`ray_trainer.py`. Reconcile with existing hint metrics and E/F policy metrics;
-do not replace them or confuse prompt hint levels with requested-hint counts.
-Test repeated samples, group denominators, and composed records separately.
+Training emits `accuracy/0_hints`, `accuracy/1_hint`, etc., plus task-variant
+groups such as `accuracy/hard/1_hint` and `accuracy/composed_k2/2_hints`.
+Validation uses the corresponding `val-accuracy/...` paths. Variant labels
+are lowercased; they represent difficulty only when the task defines them so.
+
+These are per-rollout correctness rates, aggregated across all validation
+batches before dividing. Grouping requires complete `hint_level` and `variant`
+metadata; missing metadata does not imply zero prompt hints. Empty groups are
+omitted. Existing overall accuracy, requested-hint metrics, zero-hint
+denominators, composed correctness, and E/F policy metrics remain unchanged.
+
+The configured training loggers, including W&B, receive these scalar keys.
+This does not change held-out `pipeline evaluate` reports or checkpoint
+selection. Regression tests cover repeated/reordered rollouts, unequal
+validation batches, missing metadata, and generic composed labels.
 
 ### 4. Resumable generation/evaluation
 
@@ -125,16 +137,17 @@ cluster assumptions. Copying these is not equivalent to validating the jobs.
 ## Validation and known limitations
 
 Use the project environment with the test dependencies installed and the
-vendored verl importable. The first integration passed this focused suite:
+vendored verl importable. The integration and grouped-metrics follow-up passed
+this focused suite:
 
 ```bash
 PYTHONPATH="$PWD/verl" python -m pytest -q \
-  tests/test_leetcode.py tests/test_composed.py \
+  tests/test_grouped_metrics.py tests/test_leetcode.py tests/test_composed.py \
   tests/test_method_e.py tests/test_method_a.py \
   -k 'not test_forced_generation_names_subpart and not test_forced_request_waits_for_scheduled_subpart and not test_launcher_uses_manually_selected_runner'
 ```
 
-Result: **72 passed**, plus 85 passing subtests. The service test runs real,
+Result: **75 passed**, plus 92 passing subtests. The service test runs real,
 confined Python submissions through one worker, checking function-call and
 stdin/stdout problems, shared RL scoring, and Method B hint penalties.
 
@@ -161,7 +174,9 @@ python -m pipeline list_methods --task leetcode
 git diff --check
 ```
 
-At this first integration, the generator, existing method configs/templates,
-composed reward, and all existing `verl/verl/` internals remain identical to
-`221d891`. Later steps intentionally touching them must get focused regression
-tests rather than discarding that baseline's behavior.
+At the first integration commit (`57c9018`), the generator, existing method
+configs/templates, composed reward, and all existing `verl/verl/` internals
+remained identical to `221d891`. The grouped-metrics follow-up changes
+`metric_utils.py` and `ray_trainer.py` for additive reporting only. Later steps
+intentionally touching these components must get focused regression tests
+rather than discarding that baseline's behavior.

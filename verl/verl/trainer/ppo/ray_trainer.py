@@ -48,6 +48,7 @@ from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
+    accuracy_by_hint_level,
     compute_data_metrics,
     compute_throughout_metrics,
     compute_timing_metrics,
@@ -679,6 +680,7 @@ class RayPPOTrainer:
     def _validate(self):
         data_source_lst = []
         reward_extra_infos_dict: dict[str, list] = defaultdict(list)
+        val_groups: dict[str, list] = defaultdict(list)
 
         # Lists to collect samples for the table
         sample_inputs = []
@@ -822,6 +824,9 @@ class RayPPOTrainer:
                 sample_turns.append(test_batch.non_tensor_batch["__num_turns__"])
 
             data_source_lst.append(test_batch.non_tensor_batch.get("data_source", ["unknown"] * reward_tensor.shape[0]))
+            for key in ("hint_level", "variant"):
+                if key in test_batch.non_tensor_batch:
+                    val_groups[key].extend(test_batch.non_tensor_batch[key])
 
         self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
 
@@ -845,6 +850,14 @@ class RayPPOTrainer:
         metric_dict = compute_validation_hint_metrics(
             reward_extra_infos_dict, fixed_hint_levels=hint_metrics_source == "prompt"
         )
+        if len(reward_extra_infos_dict.get("correct", [])) == len(sample_scores) and all(
+            len(val_groups[key]) == len(sample_scores) for key in ("hint_level", "variant")
+        ):
+            metric_dict.update(
+                accuracy_by_hint_level(
+                    reward_extra_infos_dict["correct"], val_groups["hint_level"], val_groups["variant"], "val-accuracy"
+                )
+            )
         if success_statistics:
             statistics = {
                 key: torch.cat([item[key] for item in success_statistics], dim=0)
