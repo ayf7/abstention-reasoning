@@ -149,6 +149,9 @@ class ComposedTask:
     def extract_answer(self, generation: str):
         return None
 
+    def check_correctness_batch(self, primitives: list[dict], generations: list[str]) -> list[tuple[bool, dict]]:
+        return [self.check_correctness(p, g) for p, g in zip(primitives, generations)]
+
     def check_correctness(self, primitive: dict, generation: str) -> tuple[bool, dict]:
         subproblems = primitive["subproblems"]
         k = len(subproblems)

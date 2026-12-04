@@ -226,7 +226,7 @@ class ChainItem:
 def build_items(task, primitives: list[dict], num_samples: int, max_hints: int) -> list[ChainItem]:
     items = []
     for primitive in primitives:
-        hints_list = get_hints_list(primitive)
+        hints_list = task.get_hints(primitive)
         local_max_hints = min(max_hints, len(hints_list))
         ground_truth = task.get_ground_truth(primitive)
         for t in range(num_samples):
@@ -322,7 +322,7 @@ def run_chain_rounds(
 
         solver_prompts = []
         for it in round_items:
-            hint_seq = hint_sequence_for_level(task_name, it.hints_list, level)
+            hint_seq = task.hint_sequence(it.hints_list, level)
             rendered = solver_template.replace("{hint_sequence}", hint_seq)
             solver_prompts.append(task.format_prompt(it.primitive, rendered, include_assistant_prefix=True))
 
@@ -401,11 +401,13 @@ def run_chain_rounds(
 
 
 def build_details(task, items: list[ChainItem]) -> list[dict]:
+    checks = task.check_correctness_batch(
+        [{"index": it.source_index, **it.ground_truth} for it in items],
+        [it.final_sample["text"] for it in items],
+    )
     details = []
-    for it in items:
+    for it, (is_correct, meta) in zip(items, checks):
         gen = it.final_sample
-        primitive_for_check = {"index": it.source_index, **it.ground_truth}
-        is_correct, meta = task.check_correctness(primitive_for_check, gen["text"])
 
         detail = {
             "index": it.source_index,
@@ -431,7 +433,7 @@ def build_details(task, items: list[ChainItem]) -> list[dict]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--task", required=True, help="Task name (countdown, math)")
+    p.add_argument("--task", required=True, help="Task name (countdown, math, leetcode)")
     p.add_argument("--eval-dataset", required=True, type=Path,
         help="Path to the raw eval partition (data/{task}/problems/eval.json)")
     p.add_argument("--verifier-model", required=True, help="Verifier (method_c) model path")

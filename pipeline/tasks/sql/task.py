@@ -57,6 +57,9 @@ class SqlTask(BaseTask):
     def __init__(self):
         super().__init__()
 
+    def hint_sequence(self, hints: list, level: int) -> str:
+        return "\n".join(hints[:level]) if level else super().hint_sequence(hints, level)
+
     def extract_answer(self, generation: str) -> str | None:
         """Extract SQL answer from model generation."""
         return extract_answer(generation)

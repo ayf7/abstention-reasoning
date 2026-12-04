@@ -324,6 +324,36 @@ class ComposedPromptsTests(unittest.TestCase):
 
 
 class ComposedGradingTests(unittest.TestCase):
+    def test_batch_evaluation_uses_composed_grading(self):
+        from pipeline.commands.inference import evaluate
+
+        task = get_task("countdown")
+        primitive = {"subproblems": [task.get_ground_truth(p) for p in countdown_problems(2)]}
+        good = "<answer_1>0 + 1</answer_1><answer_2>1 + 1</answer_2>"
+        bad = "<answer_1>0 + 1</answer_1><answer_2>1 * 1</answer_2>"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompts = root / "prompts.json"
+            save_json(prompts, [{
+                "index": 0, "ground_truth": primitive,
+                "prompt": [{"role": "user", "content": "Solve both problems."}],
+            }])
+            for n in (1, 2):
+                samples = [{"text": text} for text in (good, bad)[:n]]
+                with patch("pipeline.commands.inference.Generator") as generator:
+                    generator.return_value.generate_batched.return_value = [samples]
+                    output = evaluate(
+                        "countdown", "test-model", method_name="baseline_composed", compose_k=2,
+                        prompts_path=prompts, output_path=root / f"eval{n}.json", num_samples=n,
+                    )
+                detail = load_json(output)["details"][0]
+                if n == 1:
+                    self.assertTrue(detail["correct"])
+                    self.assertEqual(detail["subpart_correct"], [True, True])
+                else:
+                    self.assertEqual([s["correct"] for s in detail["samples"]], [True, False])
+                    self.assertEqual(detail["samples"][1]["subpart_correct"], [True, False])
+
     def test_all_subparts_must_be_correct(self):
         task = get_task("countdown")
         subs = [task.get_ground_truth(p) for p in countdown_problems(2)]

@@ -1,6 +1,7 @@
 """Base task class with shared functionality."""
 
 from collections import defaultdict
+from contextlib import contextmanager
 
 from pipeline.core.utils import extract_answer
 
@@ -55,6 +56,26 @@ class BaseTask:
         raise NotImplementedError
 
     # === Optional methods (can override) ===
+
+    rl_reward_manager: str | None = None
+
+    @contextmanager
+    def rl_runtime(self, env: dict):
+        """Optional task services around the RL subprocess."""
+        yield
+
+    def get_hints(self, primitive: dict) -> list:
+        hints = list(primitive.get("hint_exprs") or [])
+        if not hints:
+            prefix_hints = primitive.get("prefix_hints") or {}
+            hints = [prefix_hints[f"hint_{i}"] for i in range(1, 7) if f"hint_{i}" in prefix_hints]
+        return hints
+
+    def hint_sequence(self, hints: list, level: int) -> str:
+        return hints[level - 1] if level else "No partial solution"
+
+    def check_correctness_batch(self, primitives: list[dict], generations: list[str]) -> list[tuple[bool, dict]]:
+        return [self.check_correctness(p, g) for p, g in zip(primitives, generations)]
 
     # Fractional [start, end) ranges over the shuffled primitive order.
     # Tasks override this to declare their own layout; a task need not define

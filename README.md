@@ -429,6 +429,24 @@ This path currently requires full-parameter FSDP/FSDP2 training with synchronous
 vLLM rollouts, no interactive hint loop, and no fused LM-head/Liger kernels;
 unsupported configurations fail explicitly.
 
+## LeetCode task
+
+`--task leetcode` adds executable Python grading, with configs for `baseline`,
+`baseline_o2`, `method_a`, `method_b`, `method_c`, and `method_ac`. Answers are
+plain code inside `<answer>...</answer>`; fenced code inside the tags is also
+accepted. Correctness requires passing the tests and the gold-calibrated CPU
+time gate. Fixed-hint methods use the dataset's `hint_steps` ladder.
+
+The verifier runs in separate Linux worker processes using Landlock, seccomp,
+and resource limits. RL starts it on reserved CPU cores (`VERIFIER_WORKERS`,
+default 8), or connects to an existing service via `VERIFIER_SOCKET`.
+Evaluation uses that socket too, or starts a private service. See
+[verifier details](docs/leetcode_verifier.md).
+
+This integration retains the composed methods, existing generation backends,
+and CLI flags. It does not add composed LeetCode methods or import the LeetCode
+branch's async-only generation and answer-forcing refactors.
+
 ## Commands
 
 **Discovery**

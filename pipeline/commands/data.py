@@ -18,7 +18,7 @@ from pathlib import Path
 HINT_LEVELS_PER_PROBLEM = 2
 HINT_LEVEL_DECAY = 0.7
 
-from pipeline.core.io import is_parquet_prompts_path, load_json, load_prompts, save_json, save_parquet
+from pipeline.core.io import is_parquet_prompts_path, json_exists, load_json, load_prompts, save_json, save_parquet
 from pipeline.core.method import TASKS_ROOT, Method, get_primitives_path, partition_path, resolve_data_name, resolve_models_name
 from pipeline.tasks import get_task
 
@@ -423,7 +423,7 @@ def _create_prompts_single(
         hints_list = None
         hint_levels = [None]
         if num_hints is not None:
-            hints_list = _extract_hints_list(primitive)
+            hints_list = task.get_hints(primitive)
             if uses_fixed_hint_levels:
                 max_hint_level = min(num_hints, len(hints_list))
                 if uses_all_hint_levels:
@@ -449,7 +449,7 @@ def _create_prompts_single(
 
         for i, hint_level in enumerate(hint_levels):
             hint_sequence = (
-                _hint_sequence_for_level(hints_list, hint_level, task_name)
+                task.hint_sequence(hints_list, hint_level)
                 if hint_level is not None
                 else None
             )
@@ -852,6 +852,11 @@ def stitch_composed_sft(
     return output_path
 
 
+def _source_primitives(data_name: str) -> dict[int, dict]:
+    path = get_primitives_path(data_name)
+    return {p["index"]: p for p in load_json(path)} if json_exists(path) else {}
+
+
 def _create_verification_data_method_c(
     task_name: str,
     generations_path: Path,
@@ -901,6 +906,7 @@ def _create_verification_data_method_c(
     generations = load_json(generations_path)
     if isinstance(generations, dict) and "details" in generations:
         generations = generations["details"]
+    primitives = _source_primitives(data_name)
     assistant_prefix = getattr(task, "assistant_prefix", None)
 
     rng = random.Random(seed)
@@ -940,8 +946,9 @@ def _create_verification_data_method_c(
         n_correct += label
         record_ground_truth = {"correct": label}
 
+        primitive = primitives.get(source.get("source_index", index), ground_truth)
         rendered_template = template.replace("{solution}", generation_text)
-        prompt = task.format_prompt(ground_truth, rendered_template, include_assistant_prefix=True)
+        prompt = task.format_prompt(primitive, rendered_template, include_assistant_prefix=True)
 
         if pos in sft_positions:
             sft_records.append({
@@ -957,7 +964,8 @@ def _create_verification_data_method_c(
                 "index": index,
                 "run_id": run_id,
                 "primitive": {
-                    "problem": ground_truth.get("problem"),
+                    **(task.enrich_primitive_for_rl(primitive) if hasattr(task, "enrich_primitive_for_rl")
+                       else {"problem": primitive.get("problem")}),
                     "solution": generation_text,
                 },
                 "ground_truth": record_ground_truth,
@@ -989,6 +997,7 @@ def _create_verification_data_method_a(
     num_samples: int,
     source_prompts_path: Path | None = None,
     source_template: str | None = None,
+    data_name: str | None = None,
 ) -> Path:
     """Build one predictor SFT example per solver rollout.
 
@@ -1009,6 +1018,7 @@ def _create_verification_data_method_a(
     if isinstance(generations, dict) and "details" in generations:
         generations = generations["details"]
 
+    primitives = _source_primitives(resolve_data_name(task_name, data_name))
     source_prompts = None
     records = []
     positives = 0
@@ -1080,7 +1090,7 @@ def _create_verification_data_method_a(
 
         rendered_template = template.replace("{hint_sequence}", hint_sequence)
         prompt = task.format_prompt(
-            ground_truth,
+            primitives.get(source.get("source_index", index), ground_truth),
             rendered_template,
             include_assistant_prefix=False,
         )
@@ -1236,6 +1246,7 @@ def create_verification_data(
                 if run_solver else None
             ),
             source_template=solver_method.load_template(task_name, "rl") if run_solver else None,
+            data_name=data_name,
         )
     else:
         raise ValueError(f"Unsupported method_name: {method_name!r}")
