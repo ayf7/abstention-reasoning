@@ -105,6 +105,35 @@ class Method:
     nested_request: bool = False  # Keep <request></request> inside the <think> block
                                   # instead of after it, so </think> stays the single
                                   # irreversible commit point right before <answer>.
+    success_loss_weight: float | None = None
+    success_interval: int = 10
+    success_update_backbone: bool = True
+    success_only: bool = False
+    composed: bool = False  # K independent problems per datapoint (pipeline/core/composed.py)
+    compose_k: int | None = None  # Set per command via --compose-k; part of artifact names
+
+    def set_compose_k(self, compose_k: int | None) -> None:
+        """Apply --compose-k. Composed methods require it; others reject it."""
+        if not self.composed:
+            if compose_k is not None:
+                raise ValueError(f"--compose-k only applies to composed methods, not '{self.name}'")
+            return
+        if compose_k is None:
+            compose_k = self.compose_k
+        if compose_k is None or compose_k < 1:
+            raise ValueError(f"Method '{self.name}' requires --compose-k K (K >= 1)")
+        self.compose_k = compose_k
+        if self.subpart_requests:
+            # One hint (the full solution) per subpart; room for every hint,
+            # the capped exhausted requests, and the final answer turn.
+            self.max_hints = compose_k
+            max_exhausted = self.reward_kwargs.get("max_exhausted_requests") or 0
+            self.max_turns = max(self.max_turns, compose_k + max_exhausted + 1)
+
+    @property
+    def subpart_requests(self) -> bool:
+        """Composed hint methods: requests name a subpart, <request>i</request>."""
+        return self.composed and self.multi_turn
 
     # Backwards compatibility alias
     @property
@@ -164,6 +193,12 @@ class Method:
             max_hints=data.get("max_hints"),
             hint_transition=data.get("hint_transition", True),
             nested_request=data.get("nested_request", False),
+            success_loss_weight=data.get("success_loss_weight"),
+            success_interval=data.get("success_interval", 10),
+            success_update_backbone=data.get("success_update_backbone", True),
+            success_only=data.get("success_only", False),
+            composed=data.get("composed", False),
+            compose_k=data.get("compose_k"),
         )
 
     @staticmethod
@@ -209,6 +244,8 @@ class Method:
         (`extend-quad-a0.5`).
         """
         stem = f"{split}__{self.name}"
+        if self.composed and self.compose_k is not None:
+            stem = f"{stem}__k{self.compose_k}"
         return f"{stem}__{desc}" if desc else stem
 
     def formatted_dir(self, data_name: str) -> Path:

@@ -9,6 +9,7 @@ Commands:
     list_methods                List available methods for a task
     create_primitives           Generate raw puzzle data
     create_prompts              Create prompts from primitives
+    stitch_composed_sft         Composed SFT data stitched from single-problem generations
     create_ood_prompts          Create eval prompts from an OOD math benchmark
     generate                    Run model on prompts to create dataset
     train_sft                   Train SFT model on generated dataset
@@ -108,6 +109,21 @@ def cmd_create_partitions(args):
     )
 
 
+def cmd_stitch_composed_sft(args):
+    """Stitch composed SFT data."""
+    commands.stitch_composed_sft(
+        task_name=args.task,
+        method_name=args.method,
+        compose_k=args.compose_k,
+        split_name=args.split,
+        source_path=Path(args.source),
+        data_name=args.data_name,
+        rounds=args.rounds,
+        seed=args.seed,
+        output_path=Path(args.output) if args.output else None,
+    )
+
+
 def cmd_create_prompts(args):
     """Create prompts."""
     output_dir = Path(args.output) if args.output else None
@@ -124,6 +140,7 @@ def cmd_create_prompts(args):
         num_hints=args.num_hints,
         force_json=args.json,
         data_name=args.data_name,
+        compose_k=args.compose_k,
     )
 
 
@@ -135,7 +152,6 @@ def cmd_create_verification_data(args):
         output_path=Path(args.output) if args.output else None,
         method_name=args.method,
         num_samples=args.num_samples,
-        threshold=args.threshold,
         sft_fraction=args.sft_fraction,  # only relevant for method_c
         seed=args.seed,  # only relevant for method_c
         run_id=args.run_id,  # only relevant for method_c
@@ -247,6 +263,7 @@ def cmd_generate(args):
         drop_exhausted=getattr(args, "drop_exhausted", False),
         data_name=args.data_name,
         models_name=args.models_name,
+        compose_k=args.compose_k,
     )
 
     # A target correct rate turns generation into the phase-3 oversampling loop:
@@ -350,6 +367,7 @@ def cmd_evaluate(args):
         no_hints=args.no_hints,
         data_name=args.data_name,
         models_name=args.models_name,
+        compose_k=args.compose_k,
     )
 
 
@@ -383,6 +401,7 @@ def cmd_train_sft(args):
         base_model=args.base_model,
         method_name=args.method,
         run_id=getattr(args, "run_id", None),
+        compose_k=args.compose_k,
         dataset_path=dataset_path,
         eval_dataset_path=eval_dataset_path,
         output_path=output_path,
@@ -403,6 +422,7 @@ def cmd_train_sft(args):
         completion_only_loss=args.completion_only_loss,
         data_name=args.data_name,
         models_name=args.models_name,
+        model_dtype=args.model_dtype,
     )
 
 
@@ -471,6 +491,7 @@ def cmd_train_rl(args):
         task_name=args.task,
         method_name=args.method,
         run_id=args.run_id,
+        compose_k=args.compose_k,
         base_model=args.base_model,
         train_prompts_path=train_prompts_path,
         val_prompts_path=val_prompts_path,
@@ -505,6 +526,9 @@ def cmd_train_rl(args):
         save_best=args.save_best,
         best_metric=args.best_metric,
         save_hint_bests=args.save_hint_bests,
+        success_loss_weight=args.success_loss_weight,
+        success_interval=args.success_interval,
+        success_update_backbone=args.success_update_backbone,
         max_ckpt_to_keep=args.max_ckpt_to_keep,
         data_name=args.data_name,
         models_name=args.models_name,
@@ -572,16 +596,40 @@ def main():
     p.add_argument("--seed", type=int, default=42, help="Random seed for split assignment")
     p.add_argument("--no-assistant-prefix", action="store_true", help="Don't include assistant prefix")
     p.add_argument("--num-hints", type=int, default=None,
-        help="Maximum hint level. method_ac samples one level for SFT/RL and "
-             "creates every level for eval; other methods include the first N hints.")
+        help="Maximum hint level. method_e/method_f create every level on every split; "
+             "method_ac/method_a sample up to two levels for SFT and create every "
+             "level for RL/eval; other methods include the first N hints.")
     p.add_argument("--json", action="store_true", help="Force JSON output for all splits (instead of parquet for RL)")
+    p.add_argument("--compose-k", type=int, default=None,
+        help="Composed methods (baseline_composed): problems per datapoint. Selects the "
+             "{split}__{method}__k{K} artifacts.")
     p.add_argument("--data-name", help="Data directory name under data/ (default: task name)")
     p.set_defaults(func=cmd_create_prompts)
+
+    # stitch_composed_sft
+    p = subparsers.add_parser("stitch_composed_sft",
+        help="Composed SFT data stitched from correct single-problem generations")
+    p.add_argument("--task", required=True, help="Task name (math or countdown)")
+    p.add_argument("--method", default="baseline_composed",
+        help="Composed method without subpart requests (default: baseline_composed)")
+    p.add_argument("--compose-k", type=int, required=True, help="Problems per datapoint")
+    p.add_argument("--split", required=True, help="Partition the source generations came from (e.g. sft_train)")
+    p.add_argument("--source", required=True,
+        help="Single-problem generate output on that split, e.g. --method baseline "
+             "--num-samples 8 --sample-strategy random_correct")
+    p.add_argument("--rounds", type=int, default=1,
+        help="Must be 1: stitching preserves existing create_prompts datapoints without regrouping.")
+    p.add_argument("--seed", type=int, default=42,
+        help="Retained for compatibility; existing prompt groups are unchanged")
+    p.add_argument("--output",
+        help="Output path (default: data/{data_name}/sft_datasets/{split}__{method}__k{K}__stitched.json)")
+    p.add_argument("--data-name", help="Data directory name under data/ (default: task name)")
+    p.set_defaults(func=cmd_stitch_composed_sft)
 
     # create_verification_data
     p = subparsers.add_parser(
         "create_verification_data",
-        help="Create binary predictor data from multi-sample solver aggregates",
+        help="Create predictor data (method_a: one labeled example per solver rollout)",
     )
     p.add_argument("--task", required=True, help="Task name")
     p.add_argument("--method", default="method_a",
@@ -594,8 +642,6 @@ def main():
                         "method_a; auto-derived under problems_with_format/ for method_c")
     p.add_argument("--num-samples", type=int, default=10,
                    help="Required samples per source prompt (default: 10)")
-    p.add_argument("--threshold", type=float, default=0.5,
-                   help="Label 1 when pass_rate >= threshold (default: 0.5)")
     p.add_argument("--sft-fraction", type=float, default=0.1,
                    help="method_c only: fraction of records held out as SFT prompts, "
                         "rest go to RL (default: 0.1)")
@@ -749,6 +795,9 @@ def main():
     p.add_argument("--max-oversample", type=int, default=5,
         help="Cap on --target-correct-rate resampling rounds (default 5).")
     p.add_argument("--data-name", help="Data directory name under data/ (default: task name)")
+    p.add_argument("--compose-k", type=int, default=None,
+        help="Composed methods (baseline_composed): problems per datapoint. Selects the "
+             "{split}__{method}__k{K} artifacts.")
     p.add_argument("--models-name", help="Models directory name under models/ (default: data-name)")
     p.set_defaults(func=cmd_generate)
 
@@ -808,6 +857,9 @@ def main():
     p.add_argument("--seed", type=int, default=42, help="Random seed for generation (default: 42)")
     p.add_argument("--no-hints", action="store_true", help="Counterfactual eval: block hint requests during decoding so the model must answer alone")
     p.add_argument("--data-name", help="Data directory name under data/ (default: task name)")
+    p.add_argument("--compose-k", type=int, default=None,
+        help="Composed methods (baseline_composed): problems per datapoint. Selects the "
+             "{split}__{method}__k{K} artifacts.")
     p.add_argument("--models-name", help="Models directory name under models/ (default: data-name)")
     p.set_defaults(func=cmd_evaluate)
 
@@ -839,6 +891,8 @@ def main():
     p.add_argument("--task", required=True, help="Task name")
     p.add_argument("--base-model", required=True, help="Base model to fine-tune")
     p.add_argument("--method", help="Method name for auto-derived paths")
+    p.add_argument("--compose-k", type=int, default=None,
+        help="Composed methods: problems per datapoint; selects the __k{K} prompt/dataset files.")
     p.add_argument("--run-id", help="Run identifier: names the run directory under models/{method}_{sft,rl}/. Required with --method; nothing is derived from the base checkpoint.")
     p.add_argument("--dataset", help="Path to generated dataset (default: auto-detect from method)")
     p.add_argument("--eval-dataset", help="Path to held-out dataset for validation loss "
@@ -852,6 +906,8 @@ def main():
     p.add_argument("--warmup-ratio", type=float, default=0.1, help="Warmup ratio")
     p.add_argument("--max-length", type=int, default=4096, help="Maximum sequence length")
     p.add_argument("--no-bf16", action="store_true", help="Disable bfloat16 training")
+    p.add_argument("--model-dtype", choices=["bfloat16", "float16", "float32", "auto"],
+                   help="Model-loading dtype (default: loader's FP32 default)")
     p.add_argument("--report-to", default="wandb", help="Reporting integration (wandb, none)")
     p.add_argument("--project-name", help="Wandb project name (default: {task}-sft)")
     p.add_argument("--experiment-name", help="Custom experiment name (default: {method}-{run_id}-{YYYYMMDD})")
@@ -915,9 +971,12 @@ def main():
     p = subparsers.add_parser("train_rl", help="Train RL model using verl (GRPO)")
     p.add_argument("--task", required=True, help="Task name")
     p.add_argument("--method", help="Method name for auto-derived paths, template, and reward config")
+    p.add_argument("--compose-k", type=int, default=None,
+        help="Composed methods: problems per datapoint; selects the __k{K} prompt/dataset files.")
     p.add_argument(
         "--run-id",
-        help="Identifier for SFT lookup and new RL run names. Required with --method. "
+        help="Identifier for model lookup (method_f: trained AC RL; otherwise: SFT) and new RL run names. "
+        "Required with --method. "
         "For --continue-run, use the actual existing RL folder name.",
     )
     p.add_argument("--base-model", help="Base model for cold-start RL (mutually exclusive with --sft-model)")
@@ -933,11 +992,19 @@ def main():
     p.add_argument("--train-batch-size", type=int, default=64, help="Training batch size")
     p.add_argument("--val-batch-size", type=int, default=64, help="Validation batch size")
     p.add_argument("--learning-rate", type=float, default=1e-6, help="Learning rate")
-    p.add_argument("--total-steps", type=int, default=400, help="Total training steps")
+    p.add_argument("--total-steps", type=int, default=None, help="Total training steps (method_f: 100; otherwise: 400)")
     p.add_argument("--kl-coef", type=float, default=0.001, help="KL divergence coefficient")
     p.add_argument("--n-samples", type=int, default=8, help="Number of samples per prompt (group size)")
+    p.add_argument("--success-loss-weight", type=float, default=None,
+                   help="Prefix-success BCE weight (method_e: 0.1; method_f: 1; otherwise disabled).")
+    p.add_argument("--success-interval", type=int, default=None,
+                   help="Predict terminal correctness every L response tokens (method_f: 50; otherwise: 10)")
+    p.add_argument("--success-update-backbone", action=argparse.BooleanOptionalAction, default=None,
+                   help="Let BCE update the backbone as well as the success head (method_f requires false). "
+                        "--no-success-update-backbone trains only the head from BCE; RL is unchanged.")
     p.add_argument("--save-freq", type=int, default=None, help="Checkpoint save frequency (default: 25, or off when --save-best is set)")
-    p.add_argument("--test-freq", type=int, default=None, help="Validation/logging frequency (default: same as save-freq)")
+    p.add_argument("--test-freq", type=int, default=None,
+                   help="Validation/logging frequency (method_f: 20; otherwise same as save-freq)")
     p.add_argument("--max-prompt-length", type=int, default=2048, help="Maximum prompt length in tokens")
     p.add_argument("--max-response-length", type=int, default=2048, help="Maximum response length in tokens")
     p.add_argument("--max-model-len", type=int, default=8192, help="Maximum model context length (default: 8192). Set higher for multi-turn.")
@@ -954,7 +1021,9 @@ def main():
     p.add_argument("--resume", help="Path to resume from existing run")
     p.add_argument("--overwrite", action="store_true", help="Discard an existing run at this run-id and train from scratch")
     p.add_argument("--continue-run", action="store_true", help="Resume the existing run at this run-id from its latest checkpoint")
-    p.add_argument("--save-best", action=argparse.BooleanOptionalAction, default=True, help="Also emit best/, the checkpoint with the highest validation score (last/ is always written). Use --no-save-best to disable (default: enabled)")
+    p.add_argument("--save-best", action=argparse.BooleanOptionalAction, default=None,
+                   help="Also emit best/, the checkpoint with the highest validation score (last/ is always written). "
+                        "Default: disabled for method_f's frozen solver; enabled otherwise.")
     p.add_argument("--best-metric", default="auto", help="Validation metric selecting the best checkpoint (default: auto, verl's headline val-core scalar)")
     p.add_argument(
         "--save-hint-bests",

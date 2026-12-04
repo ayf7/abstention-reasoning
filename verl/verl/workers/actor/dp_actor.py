@@ -32,6 +32,7 @@ from verl.trainer.ppo.core_algos import agg_loss, compute_policy_loss, get_polic
 from verl.utils.debug import GPUMemoryLogger
 from verl.utils.device import get_device_id, get_device_name, is_cuda_available, is_npu_available
 from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
+from verl.utils.prefix_success import prefix_success_loss, success_reporting_statistics
 from verl.utils.py_functional import append_to_dict
 from verl.utils.seqlen_balancing import get_reverse_idx, rearrange_micro_batches
 from verl.utils.torch_functional import logprobs_from_logits
@@ -56,6 +57,14 @@ class DataParallelPPOActor(BasePPOActor):
         super().__init__(config)
         self.actor_module = actor_module
         self.actor_optimizer = actor_optimizer
+        self.success_loss_weight = self.config.get("success_loss_weight")
+        self.success_only = self.config.get("success_only", False)
+        if self.success_only and (
+            self.success_loss_weight is None
+            or self.success_loss_weight <= 0
+            or self.config.success_update_backbone
+        ):
+            raise ValueError("Classifier-only training requires head-only BCE with a positive weight")
 
         self.use_remove_padding = self.config.get("use_remove_padding", False)
         if torch.distributed.get_rank() == 0:
@@ -80,12 +89,13 @@ class DataParallelPPOActor(BasePPOActor):
         self.device_name = get_device_name()
 
     def _forward_micro_batch(
-        self, micro_batch, temperature, calculate_entropy=False
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        self, micro_batch, temperature, calculate_entropy=False, calculate_success=False
+    ) -> Tuple[torch.Tensor, torch.Tensor] | Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Returns:
             entropy: # (bs, response_len)
             log_probs: # (bs, response_len)
+            success_logits: (bs, response_len), only when calculate_success=True
         """
         response_length = micro_batch["responses"].size(-1)
         multi_modal_inputs = {}
@@ -175,6 +185,9 @@ class DataParallelPPOActor(BasePPOActor):
                     **extra_args,
                 )  # prevent model thinks we are generating
 
+                if calculate_success:
+                    success_rmpad = output.success_logits.squeeze(0)
+
                 if self.use_fused_kernels:
                     log_probs = output.log_probs.squeeze(0)  # (total_nnz,)
                     entropy_rmpad = output.entropy.squeeze(0)  # (total_nnz,)
@@ -218,6 +231,10 @@ class DataParallelPPOActor(BasePPOActor):
                             unpad_dim=0,
                             padding_size=pad_size,
                         )
+                    if calculate_success:
+                        success_rmpad = gather_outpus_and_unpad(
+                            success_rmpad, gather_dim=0, unpad_dim=0, padding_size=pad_size
+                        )
                 # pad back to (bsz, seqlen)
                 if calculate_entropy:
                     full_entropy = pad_input(
@@ -237,6 +254,14 @@ class DataParallelPPOActor(BasePPOActor):
                 if calculate_entropy:
                     entropy = full_entropy.squeeze(-1)[:, -response_length - 1 : -1]  # (bsz, response_length)
                 log_probs = full_log_probs.squeeze(-1)[:, -response_length - 1 : -1]  # (bsz, response_length)
+                if calculate_success:
+                    full_success = pad_input(
+                        hidden_states=success_rmpad.unsqueeze(-1),
+                        indices=indices, batch=batch_size, seqlen=seqlen,
+                    )
+                    # Unlike next-token log-probs, success reads the state
+                    # AFTER each response token, not the state before it.
+                    success_logits = full_success.squeeze(-1)[:, -response_length:]
 
             else:  # not using rmpad and no ulysses sp
                 extra_args = {}
@@ -253,6 +278,9 @@ class DataParallelPPOActor(BasePPOActor):
                     **extra_args,
                 )  # prevent model thinks we are generating
 
+                if calculate_success:
+                    success_logits = output.success_logits[:, -response_length:]
+
                 if self.use_fused_kernels:
                     log_probs = output.log_probs[:, -response_length - 1 : -1]
                     entropy = output.entropy[:, -response_length - 1 : -1]  # (bsz, response_length)
@@ -266,6 +294,8 @@ class DataParallelPPOActor(BasePPOActor):
                     if calculate_entropy:
                         entropy = verl_F.entropy_from_logits(logits)  # (bsz, response_length)
 
+            if calculate_success:
+                return entropy, log_probs, success_logits
             return entropy, log_probs
 
     def _optimizer_step(self):
@@ -303,7 +333,8 @@ class DataParallelPPOActor(BasePPOActor):
                 ``responses``:  tensor of shape [batch_size, response_length]. torch.int64.
 
         Returns:
-            torch.Tensor: the log_prob tensor
+            Log-probabilities and optional entropy. With ``report_success`` in
+            meta_info, also return per-rollout success reporting statistics.
         """
         # set to eval
         self.actor_module.eval()
@@ -314,6 +345,8 @@ class DataParallelPPOActor(BasePPOActor):
 
         def _get_micro_batches(data: DataProto) -> Tuple[list, list | None]:
             select_keys = ["responses", "input_ids", "attention_mask", "position_ids"]
+            if "response_mask" in data.batch:
+                select_keys.append("response_mask")
             batch = data.select(batch_keys=select_keys).batch
             has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch
 
@@ -350,13 +383,23 @@ class DataParallelPPOActor(BasePPOActor):
 
         log_probs_lst = []
         entropy_lst = []
+        report_success = data.meta_info.get("report_success", False)
+        success_statistics = []
         for micro_batch in micro_batches:
             if isinstance(micro_batch, DataProto):
                 micro_batch = {**micro_batch.batch, **micro_batch.non_tensor_batch}
             with torch.no_grad():
-                entropy, log_probs = self._forward_micro_batch(
-                    micro_batch, temperature=temperature, calculate_entropy=calculate_entropy
+                result = self._forward_micro_batch(
+                    micro_batch, temperature=temperature, calculate_entropy=calculate_entropy,
+                    calculate_success=report_success,
                 )
+                entropy, log_probs = result[:2]
+                if report_success:
+                    response_length = micro_batch["responses"].shape[-1]
+                    mask = micro_batch.get("response_mask", micro_batch["attention_mask"][:, -response_length:])
+                    success_statistics.append(
+                        success_reporting_statistics(result[2], mask, self.config.success_interval)
+                    )
             log_probs_lst.append(log_probs)
             if calculate_entropy:
                 entropy_lst.append(entropy)
@@ -365,6 +408,12 @@ class DataParallelPPOActor(BasePPOActor):
         entropys = None
         if calculate_entropy:
             entropys = torch.concat(entropy_lst, dim=0)
+        statistics = {}
+        if report_success:
+            statistics = {
+                key: torch.cat([item[key] for item in success_statistics], dim=0)
+                for key in success_statistics[0]
+            }
         if use_dynamic_bsz:
             indices = list(itertools.chain.from_iterable(indices))
             assert len(indices) == log_probs.size(0), f"{len(indices)} vs. {log_probs.size()}"
@@ -372,13 +421,16 @@ class DataParallelPPOActor(BasePPOActor):
             log_probs = log_probs[revert_indices]
             if calculate_entropy:
                 entropys = entropys[revert_indices]
+            statistics = {key: value[revert_indices] for key, value in statistics.items()}
 
+        if report_success:
+            return log_probs, entropys, statistics
         return log_probs, entropys
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def update_policy(self, data: DataProto):
-        # make sure we are in training mode
-        self.actor_module.train()
+        # A frozen solver stays deterministic while its linear readout learns.
+        self.actor_module.train(not self.success_only)
 
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
 
@@ -388,11 +440,13 @@ class DataParallelPPOActor(BasePPOActor):
             "input_ids",
             "attention_mask",
             "position_ids",
-            "old_log_probs",
-            "advantages",
         ]
-        if self.config.use_kl_loss:
+        if not self.success_only:
+            select_keys.extend(["old_log_probs", "advantages"])
+        if self.config.use_kl_loss and not self.success_only:
             select_keys.append("ref_log_prob")
+        if self.success_loss_weight is not None:
+            select_keys.append("success_labels")
         batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
@@ -467,8 +521,6 @@ class DataParallelPPOActor(BasePPOActor):
                     else:
                         data = data.to(get_device_id())  # actor device is cpu when using offload
                     response_mask = data["response_mask"]
-                    old_log_prob = data["old_log_probs"]
-                    advantages = data["advantages"]
 
                     clip_ratio = self.config.clip_ratio
                     clip_ratio_low = (
@@ -483,67 +535,94 @@ class DataParallelPPOActor(BasePPOActor):
 
                     # all return: (bsz, response_length)
                     calculate_entropy = False
-                    if entropy_coeff != 0:
+                    if entropy_coeff != 0 and not self.success_only:
                         calculate_entropy = True
-                    entropy, log_prob = self._forward_micro_batch(
-                        micro_batch=data, temperature=temperature, calculate_entropy=calculate_entropy
-                    )
-
-                    loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
-
-                    if self.config.policy_loss.loss_mode == "vanilla":
-                        pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower = compute_policy_loss(
-                            old_log_prob=old_log_prob,
-                            log_prob=log_prob,
-                            advantages=advantages,
-                            response_mask=response_mask,
-                            cliprange=clip_ratio,
-                            cliprange_low=clip_ratio_low,
-                            cliprange_high=clip_ratio_high,
-                            clip_ratio_c=clip_ratio_c,
-                            loss_agg_mode=loss_agg_mode,
+                    if self.success_loss_weight is not None:
+                        entropy, log_prob, success_logits = self._forward_micro_batch(
+                            micro_batch=data, temperature=temperature,
+                            calculate_entropy=calculate_entropy, calculate_success=True,
                         )
                     else:
-                        policy_loss_fn = get_policy_loss_fn(loss_mode)
-                        pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower = policy_loss_fn(
-                            old_log_prob, log_prob, advantages, response_mask, loss_agg_mode, self.config
+                        entropy, log_prob = self._forward_micro_batch(
+                            micro_batch=data, temperature=temperature, calculate_entropy=calculate_entropy
                         )
 
-                    if entropy_coeff != 0:
-                        entropy_loss = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+                    if not self.success_only:
+                        old_log_prob = data["old_log_probs"]
+                        advantages = data["advantages"]
+                        loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
 
-                        # compute policy loss
-                        policy_loss = pg_loss - entropy_loss * entropy_coeff
-                    else:
-                        policy_loss = pg_loss
+                        if self.config.policy_loss.loss_mode == "vanilla":
+                            pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower = compute_policy_loss(
+                                old_log_prob=old_log_prob,
+                                log_prob=log_prob,
+                                advantages=advantages,
+                                response_mask=response_mask,
+                                cliprange=clip_ratio,
+                                cliprange_low=clip_ratio_low,
+                                cliprange_high=clip_ratio_high,
+                                clip_ratio_c=clip_ratio_c,
+                                loss_agg_mode=loss_agg_mode,
+                            )
+                        else:
+                            policy_loss_fn = get_policy_loss_fn(loss_mode)
+                            pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower = policy_loss_fn(
+                                old_log_prob, log_prob, advantages, response_mask, loss_agg_mode, self.config
+                            )
 
-                    if self.config.use_kl_loss:
-                        ref_log_prob = data["ref_log_prob"]
-                        # compute kl loss
-                        kld = kl_penalty(
-                            logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type
+                        if entropy_coeff != 0:
+                            entropy_loss = agg_loss(
+                                loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode
+                            )
+
+                            # compute policy loss
+                            policy_loss = pg_loss - entropy_loss * entropy_coeff
+                        else:
+                            policy_loss = pg_loss
+
+                        if self.config.use_kl_loss:
+                            ref_log_prob = data["ref_log_prob"]
+                            # compute kl loss
+                            kld = kl_penalty(
+                                logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type
+                            )
+                            kl_loss = agg_loss(loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+
+                            policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
+                            micro_batch_metrics["actor/kl_loss"] = kl_loss.detach().item()
+                            micro_batch_metrics["actor/kl_coef"] = self.config.kl_loss_coef
+
+                        micro_batch_metrics.update(
+                            {
+                                "actor/pg_loss": pg_loss.detach().item(),
+                                "actor/pg_clipfrac": pg_clipfrac.detach().item(),
+                                "actor/ppo_kl": ppo_kl.detach().item(),
+                                "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
+                            }
                         )
-                        kl_loss = agg_loss(loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
 
-                        policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
-                        micro_batch_metrics["actor/kl_loss"] = kl_loss.detach().item()
-                        micro_batch_metrics["actor/kl_coef"] = self.config.kl_loss_coef
+                    if self.success_loss_weight is not None:
+                        success_loss, success_metrics = prefix_success_loss(
+                            success_logits, response_mask, data["success_labels"],
+                            self.config.success_interval,
+                        )
+                        if self.success_only:
+                            policy_loss = self.success_loss_weight * success_loss
+                        else:
+                            policy_loss = policy_loss + self.success_loss_weight * success_loss
+                        micro_batch_metrics.update(success_metrics)
+                        micro_batch_metrics["actor/success_loss_weight"] = self.success_loss_weight
+                        micro_batch_metrics["actor/success_update_backbone"] = float(
+                            self.config.success_update_backbone
+                        )
 
                     if self.config.use_dynamic_bsz:
                         # relative to the dynamic bsz
-                        loss = policy_loss * (len(data) / self.config.ppo_mini_batch_size)
+                        loss = policy_loss * (response_mask.shape[0] / self.config.ppo_mini_batch_size)
                     else:
                         loss = policy_loss / self.gradient_accumulation
                     loss.backward()
 
-                    micro_batch_metrics.update(
-                        {
-                            "actor/pg_loss": pg_loss.detach().item(),
-                            "actor/pg_clipfrac": pg_clipfrac.detach().item(),
-                            "actor/ppo_kl": ppo_kl.detach().item(),
-                            "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
-                        }
-                    )
                     append_to_dict(metrics, micro_batch_metrics)
 
                 grad_norm = self._optimizer_step()

@@ -21,9 +21,14 @@ def _model_project_tag(model_path: str) -> str:
         "Qwen/Qwen3-4B"           -> "qwen3-4b"
         ".../sft/qwen3-4b-up4x/model" -> "qwen3-4b"
         ".../sft/qwen2.5-1.5b/model"  -> "qwen2.5-1.5b"
+        ".../sft/qwen2.5-1.5b/best"   -> "qwen2.5-1.5b"
+        ".../sft/qwen3-4b/last/model" -> "qwen3-4b"
         ".../rl/default/model"         -> "default"
     """
-    name = _get_model_short_name(model_path)
+    parts = model_path.rstrip("/").split("/")
+    while len(parts) > 1 and parts[-1] in {"model", "best", "last"}:
+        parts.pop()
+    name = _get_model_short_name("/".join(parts))
     # Truncate after model size indicator (e.g., "qwen3-4b-up4x" -> "qwen3-4b")
     match = re.match(r'(.*?\d+\.?\d*b)', name, re.IGNORECASE)
     return match.group(1) if match else name
@@ -126,6 +131,7 @@ def train_sft(
     base_model: str,
     method_name: str | None = None,
     run_id: str | None = None,
+    compose_k: int | None = None,
     dataset_path: Path | None = None,
     eval_dataset_path: Path | None = None,
     output_path: Path | None = None,
@@ -146,6 +152,7 @@ def train_sft(
     strip_think_tokens: bool = False,
     data_name: str | None = None,
     models_name: str | None = None,
+    model_dtype: str | None = None,
 ) -> Path:
     """
     Train an SFT model on generated dataset.
@@ -180,6 +187,7 @@ def train_sft(
         warmup_ratio: Warmup ratio
         max_length: Maximum sequence length
         bf16: Use bfloat16 training
+        model_dtype: Optional model-loading dtype (default: loader's FP32 default)
         report_to: Reporting integration ("none", "wandb", etc.)
         project_name: Wandb project name (default: {task}-sft)
         experiment_name: Custom experiment name (default: {method}-{run_id}-{YYYYMMDD})
@@ -199,6 +207,7 @@ def train_sft(
     method = None
     if method_name is not None:
         method = Method.load(method_name, task_name)
+        method.set_compose_k(compose_k)
 
     # Default dataset path - look for the method's generated sft_train dataset
     if dataset_path is None:
@@ -268,8 +277,12 @@ def train_sft(
     print(f"Loading dataset from {dataset_path}")
     data = load_json(dataset_path)
 
-    # Get task for potential custom filtering
+    # Get task for potential custom filtering. Composed methods filter with the
+    # composed wrapper (all-K correctness; strict request checks for hint methods).
     task = get_task(task_name)
+    if method is not None and method.composed:
+        from pipeline.commands.inference import _wrap_composed_task
+        task = _wrap_composed_task(task, method, task_name)
 
     # Use task-specific filter if available, otherwise keep only correct
     if hasattr(task, 'filter_for_sft'):
@@ -503,12 +516,13 @@ def train_sft(
         metric_for_best_model="eval_loss" if has_eval else None,
         greater_is_better=False if has_eval else None,
         bf16=bf16,
+        model_init_kwargs={"dtype": model_dtype} if model_dtype else None,
         report_to=report_to,
         run_name=experiment_name,
     )
 
     # Initialize wandb if enabled
-    if report_to == "wandb":
+    if report_to == "wandb" and training_args.process_index == 0:
         import wandb
         wandb.init(project=project_name, name=experiment_name, reinit=True)
 
@@ -524,7 +538,11 @@ def train_sft(
 
     trainer.train()
 
-    return _finalize_training_run(trainer, tokenizer, output_path, has_eval)
+    trainer.accelerator.wait_for_everyone()
+    if trainer.accelerator.is_main_process:
+        _finalize_training_run(trainer, tokenizer, output_path, has_eval)
+    trainer.accelerator.wait_for_everyone()
+    return output_path
 
 
 def train_classifier(
@@ -1140,6 +1158,7 @@ def train_rl(
     task_name: str,
     method_name: str | None = None,
     run_id: str | None = None,
+    compose_k: int | None = None,
     base_model: str | None = None,
     train_prompts_path: Path | None = None,
     val_prompts_path: Path | None = None,
@@ -1149,7 +1168,7 @@ def train_rl(
     train_batch_size: int = 64,
     val_batch_size: int = 64,
     learning_rate: float = 1e-6,
-    total_steps: int = 400,
+    total_steps: int | None = None,
     kl_coef: float = 0.001,
     n_samples: int = 8,
     save_freq: int | None = None,
@@ -1171,12 +1190,15 @@ def train_rl(
     shuffle_seed: int | None = None,
     overwrite: bool = False,
     continue_run: bool = False,
-    save_best: bool = False,
+    save_best: bool | None = False,
     best_metric: str = "auto",
     max_ckpt_to_keep: int | None = None,
     data_name: str | None = None,
     models_name: str | None = None,
     save_hint_bests: bool = False,
+    success_loss_weight: float | None = None,
+    success_interval: int | None = None,
+    success_update_backbone: bool | None = None,
 ) -> Path:
     """
     Train RL model using verl (GRPO algorithm).
@@ -1195,11 +1217,11 @@ def train_rl(
         train_batch_size: Training batch size
         val_batch_size: Validation batch size
         learning_rate: Learning rate
-        total_steps: Total training steps
+        total_steps: Total training steps (method_f: 100; otherwise: 400)
         kl_coef: KL divergence coefficient
         n_samples: Number of samples per prompt
         save_freq: Checkpoint save frequency
-        test_freq: Validation/logging frequency (default: same as save_freq)
+        test_freq: Validation/logging frequency (method_f: 20; otherwise: same as save_freq)
         max_prompt_length: Maximum prompt length in tokens
         max_response_length: Maximum response length in tokens
         max_model_len: Maximum model context length (default: prompt + response length).
@@ -1223,6 +1245,9 @@ def train_rl(
         models_name: Models directory name (default: data_name)
         save_hint_bests: Also retain winners for zero-hint validation accuracy and
             its equal-weight average with best_metric, plus the latest checkpoint.
+        success_loss_weight: Weight for prefix-success BCE (method_e default: 0.1).
+        success_interval: Predict success every L response tokens (default: 10).
+        success_update_backbone: Whether BCE also updates the backbone (default: True).
 
     Returns:
         Path to trained model
@@ -1248,10 +1273,17 @@ def train_rl(
     method = None
     if method_name is not None:
         method = Method.load(method_name, task_name)
+        method.set_compose_k(compose_k)
 
     # Validate mutual exclusion
     if base_model is not None and sft_model_path is not None:
         raise ValueError("Cannot specify both --base-model and --sft-model")
+
+    success_only = method.success_only if method else False
+    if total_steps is None:
+        total_steps = 100 if success_only else 400
+    if save_best is None:
+        save_best = not success_only
 
     # Frequencies. With --save-best the periodic save is off by default: the only
     # checkpoints worth keeping are the ones validation picked, and an explicit
@@ -1260,7 +1292,7 @@ def train_rl(
     if save_freq is None:
         save_freq = -1 if save_best else 25
     if test_freq is None:
-        test_freq = save_freq if save_freq > 0 else 25
+        test_freq = 20 if success_only else (save_freq if save_freq > 0 else 25)
     if save_hint_bests and not save_best:
         raise ValueError("--save-hint-bests requires --save-best")
     if save_best and test_freq <= 0:
@@ -1298,7 +1330,10 @@ def train_rl(
     elif sft_model_path is not None:
         actor_model = str(sft_model_path)
     elif method is not None and run_id:
-        actor_model = str(method.sft_model_path(models_name, run_id))
+        if success_only:
+            actor_model = str(Method.load("method_ac", task_name).rl_model_path(models_name, run_id))
+        else:
+            actor_model = str(method.sft_model_path(models_name, run_id))
     else:
         raise ValueError("Either --base-model or --sft-model is required (or use --method and --run-id)")
 
@@ -1368,6 +1403,25 @@ def train_rl(
                 if not isinstance(saved_actor, str) or not saved_actor:
                     raise ValueError(f"Invalid actor_rollout_ref.model.path in {saved_config_path}")
                 actor_model = saved_actor
+
+    saved_actor_config = saved_config.get("actor_rollout_ref", {}).get("actor", {}) if saved_config else {}
+    if success_loss_weight is None:
+        success_loss_weight = saved_actor_config.get(
+            "success_loss_weight", method.success_loss_weight if method else None
+        )
+    if success_interval is None:
+        success_interval = saved_actor_config.get(
+            "success_interval", method.success_interval if method else 10
+        )
+    if success_update_backbone is None:
+        success_update_backbone = saved_actor_config.get(
+            "success_update_backbone", method.success_update_backbone if method else True
+        )
+    from verl.utils.prefix_success import validate_success_config
+
+    validate_success_config(success_loss_weight, success_interval, success_update_backbone)
+    if success_only and (success_update_backbone or success_loss_weight is None or success_loss_weight <= 0):
+        raise ValueError("Method F requires head-only training and a positive success_loss_weight")
 
     # A prompts file that does not exist used to be handed straight to verl,
     # which then failed much later with an opaque error. Only explicitly-passed
@@ -1440,6 +1494,14 @@ def train_rl(
                 f"Please provide --reward-function."
             )
 
+    # Composed rollouts answer K subproblems; the shared wrapper splits them and
+    # scores each with the scorer the method would use uncomposed.
+    if method is not None and method.composed:
+        reward_kwargs["base_reward_path"] = str(Path(reward_function_path).resolve())
+        reward_kwargs["base_reward_name"] = reward_function_name
+        reward_function_path = repo_root / "verl/recipe/shared/composed_reward.py"
+        reward_function_name = "compute_score"
+
     # Create output directories
     checkpoints_dir.mkdir(parents=True, exist_ok=True)
     rollouts_dir.mkdir(parents=True, exist_ok=True)
@@ -1494,6 +1556,9 @@ def train_rl(
     print(f"Wandb: {wandb}")
     if save_hint_bests:
         print("Checkpoint retention: best reward/selected metric, best hint_0 accuracy, best combined, and latest")
+    if success_loss_weight is not None:
+        print(f"Prefix success: weight={success_loss_weight}, every {success_interval} tokens, "
+              f"update_backbone={success_update_backbone}")
     if template_content:
         print(f"Template: {method.template_variant}/rl.txt")
     print(f"=================================")
@@ -1524,6 +1589,7 @@ def train_rl(
         f"data.val_batch_size={val_batch_size}",
         f"data.max_prompt_length={max_prompt_length}",
         f"data.max_response_length={max_response_length}",
+        f"data.hint_metrics_source={'prompt' if method_name in {'method_ac', 'method_e', 'method_f'} else 'rollout'}",
         f"custom_reward_function.path={reward_function_path}",
         f"custom_reward_function.name={reward_function_name}",
         f"actor_rollout_ref.model.path={actor_model}",
@@ -1531,7 +1597,7 @@ def train_rl(
         "actor_rollout_ref.actor.use_dynamic_bsz=True",
         f"actor_rollout_ref.actor.optim.lr={learning_rate}",
         f"actor_rollout_ref.actor.ppo_mini_batch_size={train_batch_size}",
-        "actor_rollout_ref.actor.use_kl_loss=True",
+        f"actor_rollout_ref.actor.use_kl_loss={not success_only}",
         "actor_rollout_ref.actor.ppo_micro_batch_size=8",
         f"actor_rollout_ref.rollout.n={n_samples}",
         f"actor_rollout_ref.rollout.max_model_len={max_model_len}",
@@ -1604,6 +1670,9 @@ def train_rl(
     # hint exchanges instead of closing and reopening it around each one.
     if method is not None and method.nested_request:
         cmd.append("+actor_rollout_ref.rollout.nested_request=True")
+    # Composed hint methods: <request>i</request> asks for subpart i's solution.
+    if method is not None and method.subpart_requests:
+        cmd.append(f"+actor_rollout_ref.rollout.subpart_requests={method.compose_k}")
 
     # Add reward kwargs if specified in method config
     # Use + prefix to add new config keys
@@ -1612,6 +1681,14 @@ def train_rl(
             cmd.append(f"+custom_reward_function.reward_kwargs.{key}={value}")
 
     # Raw hydra overrides go last so they win over everything derived above.
+    if success_loss_weight is not None:
+        cmd.extend([
+            f"actor_rollout_ref.actor.success_loss_weight={success_loss_weight}",
+            f"actor_rollout_ref.actor.success_interval={success_interval}",
+            f"actor_rollout_ref.actor.success_update_backbone={success_update_backbone}",
+        ])
+    if success_only:
+        cmd.append("actor_rollout_ref.actor.success_only=True")
     if extra_overrides:
         cmd.extend(extra_overrides)
 

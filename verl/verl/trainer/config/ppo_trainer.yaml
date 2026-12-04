@@ -31,6 +31,9 @@ data:
   # The field used to select the reward function (if using different ones per example).
   reward_fn_key: data_source
 
+  # Hint-grouped reporting uses rollout exchanges, or the input hint_level for fixed-hint solvers.
+  hint_metrics_source: rollout
+
   # Maximum prompt length. All prompts will be left-padded to this length.
   # An error will be reported if the length is too long.
   max_prompt_length: 512
@@ -155,6 +158,18 @@ actor_rollout_ref:
 
   # actor configs
   actor:
+
+    # Null disables prefix-success training; zero retains the head with no BCE contribution.
+    success_loss_weight: null
+
+    # Predict terminal correctness after every L generated response tokens.
+    success_interval: 10
+
+    # False detaches hidden states for BCE; RL still updates the backbone.
+    success_update_backbone: true
+
+    # Classifier-only training freezes the LM and excludes policy, KL, and entropy losses.
+    success_only: false
 
     # fsdp, fsdp2 or megatron. fsdp backend used here.
     strategy: fsdp

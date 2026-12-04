@@ -52,6 +52,7 @@ from verl.trainer.ppo.metric_utils import (
     compute_throughout_metrics,
     compute_timing_metrics,
     compute_validation_hint_metrics,
+    hint_metrics_reward_info,
     process_validation_metrics,
 )
 from verl.trainer.ppo.reward import compute_reward, compute_reward_async
@@ -60,6 +61,7 @@ from verl.utils.debug import marked_timer
 from verl.utils.metric import (
     reduce_metrics,
 )
+from verl.utils.prefix_success import rollout_success_labels, success_policy_metrics, success_reporting_metrics
 from verl.utils.seqlen_balancing import get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.utils.torch_functional import masked_mean
 from verl.utils.tracking import ValidationGenerationsLogger
@@ -683,6 +685,24 @@ class RayPPOTrainer:
         sample_outputs = []
         sample_scores = []
         sample_turns = []
+        success_statistics = []
+        success_labels = []
+        hint_metrics_source = OmegaConf.select(self.config, "data.hint_metrics_source", default="rollout")
+        report_policy = (
+            self.config.actor_rollout_ref.actor.get("success_loss_weight") is not None
+            and hint_metrics_source == "prompt"
+        )
+        policy_records = []
+        self.success_policy_frontier = None
+        expected_policy_levels = None
+        if report_policy and hasattr(getattr(self, "val_dataset", None), "data_files"):
+            import pyarrow.parquet as pq
+
+            expected_policy_levels = defaultdict(set)
+            for path in self.val_dataset.data_files:
+                rows = pq.read_table(path, columns=["data_source", "source_index", "hint_level"]).to_pylist()
+                for row in rows:
+                    expected_policy_levels[(row["data_source"], row["source_index"])].add(row["hint_level"])
 
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
@@ -765,12 +785,37 @@ class RayPPOTrainer:
             scores = reward_tensor.sum(-1).cpu().tolist()
             sample_scores.extend(scores)
 
+            if self.config.actor_rollout_ref.actor.get("success_loss_weight") is not None:
+                if "response_mask" not in test_batch.batch:
+                    test_batch.batch["response_mask"] = compute_response_mask(test_batch)
+                test_batch.meta_info["report_success"] = True
+                padded, success_pad_size = pad_dataproto_to_divisor(test_batch, self.actor_rollout_wg.world_size)
+                report = self.actor_rollout_wg.compute_log_prob(padded)
+                report = unpad_dataproto(report, pad_size=success_pad_size)
+                success_statistics.append(
+                    {key: value for key, value in report.batch.items() if key.startswith("success_report_")}
+                )
+                success_labels.append(rollout_success_labels(result.get("reward_extra_info", {}), len(test_batch)))
+                if report_policy:
+                    if "source_index" not in test_batch.non_tensor_batch:
+                        raise ValueError("Method E policy replay requires source_index in validation prompts")
+                    sources = test_batch.non_tensor_batch.get("data_source", ["unknown"] * len(test_batch))
+                    policy_records.extend(zip(
+                        sources,
+                        test_batch.non_tensor_batch["source_index"],
+                        test_batch.non_tensor_batch["hint_level"].tolist(),
+                        success_labels[-1].tolist(),
+                        report.batch["success_report_min_probability"].tolist(),
+                    ))
+
             reward_extra_infos_dict["reward"].extend(scores)
             print(f"len reward_extra_infos_dict['reward']: {len(reward_extra_infos_dict['reward'])}")
-            if "reward_extra_info" in result:
-                for key, lst in result["reward_extra_info"].items():
-                    reward_extra_infos_dict[key].extend(lst)
-                    print(f"len reward_extra_infos_dict['{key}']: {len(reward_extra_infos_dict[key])}")
+            reward_extra_info = hint_metrics_reward_info(
+                test_batch, result.get("reward_extra_info", {}), hint_metrics_source
+            )
+            for key, lst in reward_extra_info.items():
+                reward_extra_infos_dict[key].extend(lst)
+                print(f"len reward_extra_infos_dict['{key}']: {len(reward_extra_infos_dict[key])}")
 
             # collect num_turns of each prompt
             if "__num_turns__" in test_batch.non_tensor_batch:
@@ -797,7 +842,20 @@ class RayPPOTrainer:
         data_sources = np.concatenate(data_source_lst, axis=0)
 
         data_src2var2metric2val = process_validation_metrics(data_sources, sample_inputs, reward_extra_infos_dict)
-        metric_dict = compute_validation_hint_metrics(reward_extra_infos_dict)
+        metric_dict = compute_validation_hint_metrics(
+            reward_extra_infos_dict, fixed_hint_levels=hint_metrics_source == "prompt"
+        )
+        if success_statistics:
+            statistics = {
+                key: torch.cat([item[key] for item in success_statistics], dim=0)
+                for key in success_statistics[0]
+            }
+            metric_dict.update(success_reporting_metrics(statistics, torch.cat(success_labels), "val/success"))
+        if report_policy:
+            policy_metrics, self.success_policy_frontier = success_policy_metrics(
+                policy_records, self.config.actor_rollout_ref.rollout.val_kwargs.n, expected_policy_levels
+            )
+            metric_dict.update(policy_metrics)
         for data_source, var2metric2val in data_src2var2metric2val.items():
             core_var = "acc" if "acc" in var2metric2val else "reward"
             for var_name, metric2val in var2metric2val.items():
@@ -1217,7 +1275,10 @@ class RayPPOTrainer:
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
-            logger.log(data=val_metrics, step=self.global_steps)
+            logger.log(
+                data=val_metrics, step=self.global_steps,
+                success_policy_frontier=getattr(self, "success_policy_frontier", None),
+            )
             if self.config.trainer.get("val_only", False):
                 return
 
@@ -1370,7 +1431,11 @@ class RayPPOTrainer:
 
                     # recompute old_log_probs
                     with marked_timer("old_log_prob", timing_raw, color="blue"):
+                        batch.meta_info["report_success"] = (
+                            self.config.actor_rollout_ref.actor.get("success_loss_weight") is not None
+                        )
                         old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
+                        batch.meta_info.pop("report_success", None)
                         entropys = old_log_prob.batch["entropys"]
                         response_masks = batch.batch["response_mask"]
                         loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
@@ -1426,8 +1491,24 @@ class RayPPOTrainer:
                             reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
                         batch.batch["token_level_scores"] = reward_tensor
 
+                        reward_extra_infos_dict = hint_metrics_reward_info(
+                            batch, reward_extra_infos_dict,
+                            OmegaConf.select(self.config, "data.hint_metrics_source", default="rollout"),
+                        )
                         if reward_extra_infos_dict:
                             batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
+
+                        if self.config.actor_rollout_ref.actor.get("success_loss_weight") is not None:
+                            batch.batch["success_labels"] = rollout_success_labels(
+                                reward_extra_infos_dict, len(batch), device=reward_tensor.device
+                            )
+                            statistics = {
+                                key: batch.batch.pop(key)
+                                for key in list(batch.batch.keys()) if key.startswith("success_report_")
+                            }
+                            metrics.update(
+                                success_reporting_metrics(statistics, batch.batch["success_labels"], "actor/success")
+                            )
 
                         # compute rewards. apply_kl_penalty if available
                         if self.config.algorithm.use_kl_in_reward:
@@ -1558,7 +1639,13 @@ class RayPPOTrainer:
                 metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))
 
                 # TODO: make a canonical logger that supports various backend
-                logger.log(data=metrics, step=self.global_steps)
+                logger.log(
+                    data=metrics, step=self.global_steps,
+                    success_policy_frontier=(
+                        getattr(self, "success_policy_frontier", None)
+                        if "val/success_policy/accuracy_at_0" in metrics else None
+                    ),
+                )
 
                 progress_bar.update(1)
                 self.global_steps += 1

@@ -4,7 +4,10 @@ Data commands - primitives and prompts creation.
 
 import gc
 import inspect
+import itertools
+import json
 import random
+import re
 import time
 from pathlib import Path
 
@@ -153,6 +156,7 @@ def create_prompts(
     num_hints: int | None = None,
     force_json: bool = False,
     data_name: str | None = None,
+    compose_k: int | None = None,
 ) -> Path | dict[str, Path]:
     """
     Create prompts from primitives for a given split (or all splits).
@@ -171,6 +175,7 @@ def create_prompts(
         include_assistant_prefix: Whether to include assistant's opening
         num_hints: Number of hints to extract from prefix_hints (0-6). If None, no hint injection.
         data_name: Data directory name (default: task_name)
+        compose_k: Problems per datapoint for composed methods (e.g. baseline_composed)
 
     Returns:
         Path to created prompts file, or dict of paths if split="all"
@@ -182,6 +187,15 @@ def create_prompts(
     method = None
     if method_name is not None:
         method = Method.load(method_name, task_name)
+        method.set_compose_k(compose_k)
+    elif compose_k is not None:
+        raise ValueError("--compose-k requires a composed --method (e.g. baseline_composed)")
+
+    if method is not None and method.composed:
+        from pipeline.core.composed import check_composed_task
+        check_composed_task(task_name)
+        if num_hints is not None:
+            raise ValueError(f"{method.name} does not support --num-hints")
 
     # Default primitives path
     if primitives_path is None:
@@ -315,6 +329,18 @@ def _create_prompts_single(
 ) -> Path:
     """Apply a method's template to one materialized partition."""
     data_name = resolve_data_name(task_name, data_name)
+    if method is not None and method.composed:
+        return _create_composed_prompts_single(
+            task=task,
+            task_name=task_name,
+            data_name=data_name,
+            output_path=output_path,
+            split_name=split_name,
+            seed=seed,
+            include_assistant_prefix=include_assistant_prefix,
+            assistant_prefix=assistant_prefix,
+            method=method,
+        )
     # Read the partition rather than recomputing it. create_partitions wrote it
     # down precisely so that every method formats the *same* problems, and so
     # that editing a SPLITS boundary later cannot silently repartition work
@@ -330,7 +356,7 @@ def _create_prompts_single(
     # Determine format from output path
     fmt = "parquet" if str(output_path).endswith(".parquet") else "json"
     uses_fixed_hint_levels = (
-        method is not None and method.name in {"method_ac", "method_a"}
+        method is not None and method.name in {"method_ac", "method_a", "method_e", "method_f"}
     )
     if uses_fixed_hint_levels and num_hints is None:
         raise ValueError(f"{method.name} requires --num-hints")
@@ -341,9 +367,12 @@ def _create_prompts_single(
 
     is_parquet = fmt == "parquet"
 
-    # Eval and every rl_* split cover every hint level (0..num_hints) per
-    # problem, rather than sampling HINT_LEVELS_PER_PROBLEM of them.
-    uses_all_hint_levels = split_name == "eval" or "rl_" in split_name
+    # E/F cover every hint level on every split; A/AC sample SFT levels.
+    uses_all_hint_levels = (
+        (method is not None and method.name in {"method_e", "method_f"})
+        or split_name == "eval"
+        or "rl_" in split_name
+    )
 
     # Splits that cover every hint level emit up to num_hints + 1 records per
     # problem, so their record-index stride must be wide enough that indices
@@ -500,6 +529,329 @@ def _create_prompts_single(
     return output_path
 
 
+def composed_solution_hint(primitive: dict, task_name: str) -> str:
+    """A subpart's full solution for composed hint methods.
+
+    Countdown hints are progressive subexpressions whose last one is the whole
+    answer expression, so the last hint alone is the solution. Math hints are
+    solution steps, so all of them are joined in order.
+    """
+    hints = _extract_hints_list(primitive)
+    if not hints:
+        raise ValueError(f"Problem {primitive.get('index')} has no hints to build a solution from")
+    if task_name == "countdown":
+        return str(hints[-1]).strip()
+    return "\n".join(str(h).strip() for h in hints)
+
+
+def _composed_base_record(task, task_name: str, method: "Method", group: list[dict],
+                          group_index: int, split_name: str) -> dict:
+    """Everything in a composed record except the rendered prompt."""
+    ground_truth = {
+        "num_subparts": len(group),
+        "source_indices": [p["index"] for p in group],
+        "subproblems": [task.get_ground_truth(p) for p in group],
+    }
+    if method.subpart_requests:
+        # Hint i is subpart i's complete solution. The rollout reads
+        # ground_truth["hint_exprs"] and serves <request>i</request> with entry i-1.
+        ground_truth["hint_exprs"] = [composed_solution_hint(p, task_name) for p in group]
+    return {
+        "index": group_index,
+        "ground_truth": ground_truth,
+        "variant": f"composed_k{len(group)}",
+        "split": split_name,
+        "source_indices": ground_truth["source_indices"],
+        "source_variants": [p.get("variant", "unknown") for p in group],
+    }
+
+
+def _composed_messages(system_message: str | None, user_content: str,
+                       assistant_prefix: str | None) -> list[dict]:
+    messages = []
+    if system_message:
+        messages.append({"role": "system", "content": system_message})
+    messages.append({"role": "user", "content": user_content})
+    if assistant_prefix:
+        messages.append({"role": "assistant", "content": assistant_prefix})
+    return messages
+
+
+def _create_composed_prompts_single(
+    task,
+    task_name: str,
+    data_name: str,
+    output_path: Path,
+    split_name: str,
+    seed: int,
+    include_assistant_prefix: bool,
+    assistant_prefix: str | None,
+    method: "Method",
+) -> Path:
+    """Compose K problems from one partition into each datapoint.
+
+    The partition is only read. Problems are shuffled with `seed` and chunked
+    into disjoint groups of K (sampling without replacement); the remainder of
+    N mod K problems is dropped. ground_truth holds each subpart's own base
+    ground truth, so grading reuses the base task's checker per subpart.
+    method_ac_composed expands each fixed group into every subset of subparts
+    whose full solutions are provided in the prompt, including the empty set.
+    """
+    from pipeline.core.composed import (
+        build_composed_fields,
+        group_disjoint,
+        load_subproblem_template,
+        render_fields,
+    )
+
+    partition = partition_path(data_name, split_name)
+    if not partition.exists():
+        raise FileNotFoundError(
+            f"No {split_name} partition at {partition}. "
+            f"Run 'python -m pipeline create_partitions --task {task_name}' first."
+        )
+    problems = load_json(partition)
+    k = method.compose_k
+    groups = group_disjoint(problems, k, seed)
+    if not groups:
+        raise ValueError(f"{split_name} has {len(problems)} problems, fewer than K={k}")
+
+    is_parquet = str(output_path).endswith(".parquet")
+    subproblem_template = load_subproblem_template(task_name, method.template_variant)
+    template = method.load_template(task_name, split_name.split("_")[0])
+    system_message = getattr(task, "system_message", None)
+    fixed_hints = method.name == "method_ac_composed"
+
+    records = []
+    for group_index, group in enumerate(groups):
+        subsets = (
+            itertools.chain.from_iterable(
+                itertools.combinations(range(1, k + 1), n) for n in range(k + 1)
+            )
+            if fixed_hints else [()]
+        )
+        solutions = [composed_solution_hint(p, task_name) for p in group] if fixed_hints else []
+        for subset in subsets:
+            record_index = len(records)
+            fields = build_composed_fields(group, subproblem_template)
+            record = _composed_base_record(task, task_name, method, group, record_index, split_name)
+            if fixed_hints:
+                hint_sequence = "\n\n".join(
+                    f"Solution to Subpart {i}:\n{solutions[i - 1]}" for i in subset
+                ) if subset else "No subpart solutions provided"
+                # Keep raw problem text last, as in build_composed_fields.
+                subproblems = fields.pop("subproblems")
+                fields.update(hint_sequence=hint_sequence, subproblems=subproblems)
+                record.update(
+                    source_index=group_index,
+                    hinted_subparts=list(subset),
+                    hint_level=len(subset),
+                    hint_sequence=hint_sequence,
+                )
+            ground_truth = record["ground_truth"]
+            if is_parquet:
+                # verl renders `primitive` into rl.txt at train time.
+                record.update({
+                    "primitive": fields,
+                    "data_source": task_name,
+                    "assistant_prefix": assistant_prefix,
+                    "extra_info": {"index": record_index},
+                    "reward_model": {"style": "rule", "ground_truth": ground_truth},
+                })
+            else:
+                record["prompt"] = _composed_messages(
+                    system_message, render_fields(template, fields),
+                    assistant_prefix if include_assistant_prefix else None)
+            records.append(record)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if is_parquet:
+        save_parquet(output_path, records)
+    else:
+        save_json(output_path, records)
+    dropped = len(problems) - len(groups) * k
+    print(f"Saved {len(records)} composed records (K={k}, {len(problems)} problems, "
+          f"{dropped} left over) to {output_path}")
+    return output_path
+
+
+_SINGLE_ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
+_STITCH_FORBIDDEN = ("<think>", "<answer", "</answer", "<request", "<response")
+
+
+def _single_problem_trace(generation: str) -> tuple[str, str] | None:
+    """(reasoning, answer) from a single-problem `...</think> <answer>x</answer>`
+    generation, or None if it is not exactly that shape."""
+    if generation.count("</think>") != 1:
+        return None
+    reasoning, tail = generation.split("</think>")
+    answers = _SINGLE_ANSWER_RE.findall(tail)
+    if len(answers) != 1 or _SINGLE_ANSWER_RE.sub("", tail).strip():
+        return None
+    if any(tag in reasoning for tag in _STITCH_FORBIDDEN):
+        return None
+    reasoning, answer = reasoning.strip(), answers[0].strip()
+    if not reasoning or not answer:
+        return None
+    return reasoning, answer
+
+
+def stitched_composed_generation(
+    traces: list[tuple[str, str]],
+    hinted_solutions: dict[int, str] | None = None,
+) -> str:
+    """One composed generation from K single-problem (reasoning, answer) traces.
+
+    It continues the assistant prefill, so it starts inside the think block:
+    each subpart's reasoning under a `Subpart i:` header (the prompt's own
+    labels), one </think>, then the K numbered answer tags.
+    """
+    hinted_solutions = hinted_solutions or {}
+    body = "\n\n".join(
+        f"For subpart {i}, the expert tells me that the solution is {hinted_solutions[i]}"
+        if i in hinted_solutions else f"Subpart {i}: {reasoning}"
+        for i, (reasoning, _) in enumerate(traces, start=1)
+    )
+    answers = "\n".join(f"<answer_{i}> {answer} </answer_{i}>" for i, (_, answer) in enumerate(traces, start=1))
+    return f"\n\n{body}\n</think>\n\n{answers}"
+
+
+def stitch_composed_sft(
+    task_name: str,
+    method_name: str,
+    compose_k: int,
+    split_name: str,
+    source_path: Path,
+    data_name: str | None = None,
+    rounds: int = 1,
+    seed: int = 42,
+    output_path: Path | None = None,
+) -> Path:
+    """Composed SFT data stitched from correct single-problem generations.
+
+    source_path is a single-problem `generate` output on the same split (e.g.
+    --method baseline --sample-strategy random_correct). Every correct, cleanly
+    formatted trace is matched to its partition problem. Existing create_prompts
+    datapoints are preserved, including their groups, order, and indices. A
+    datapoint is kept only if every subpart has a usable correct baseline trace.
+    Targets are re-graded, so every kept record is correct by construction.
+
+    Only methods without subpart requests: a stitched trace never asks for a hint.
+    For method_ac_composed, hinted subparts acknowledge the prompt's expert
+    solutions instead of repeating unaided reasoning. Unhinted subparts use
+    baseline reasoning. `rounds` must be 1; `seed` is retained for compatibility
+    but does not change the existing prompt datapoints.
+    """
+    from pipeline.core.composed import (
+        ComposedTask,
+        check_composed_task,
+    )
+
+    data_name = resolve_data_name(task_name, data_name)
+    check_composed_task(task_name)
+    method = Method.load(method_name, task_name)
+    method.set_compose_k(compose_k)
+    if not method.composed or method.subpart_requests:
+        raise ValueError(f"stitch_composed_sft needs a composed method without subpart requests, got {method_name}")
+    if rounds != 1:
+        raise ValueError(f"{method.name} uses fixed prompt datapoints and requires --rounds 1")
+    fixed_hints = method.name == "method_ac_composed"
+    task = get_task(task_name)
+    prompts_path = method.formatted_path(data_name, split_name)
+    try:
+        prompt_records = load_prompts(
+            prompts_path, template=method.load_template(task_name, split_name.split("_")[0]),
+            system_message=getattr(task, "system_message", None),
+        )
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"No composed prompts at {prompts_path}. Run create_prompts for "
+            f"{method_name} --compose-k {compose_k} --split {split_name} first."
+        ) from exc
+    k = method.compose_k
+
+    problems = load_json(partition_path(data_name, split_name))
+    by_index = {p["index"]: p for p in problems}
+    def gt_key(gt):
+        if task_name == "math" and isinstance(gt, dict):
+            gt = {key: gt.get(key) for key in ("problem", "answer")}
+        return json.dumps(gt, sort_keys=True, default=str)
+
+    by_gt: dict[str, list[dict]] = {}
+    for p in problems:
+        by_gt.setdefault(gt_key(task.get_ground_truth(p)), []).append(p)
+
+    traces: dict = {}
+    counts = {"source": 0, "correct": 0, "bad_format": 0, "unmatched": 0, "regrade_failed": 0}
+    for rec in load_json(source_path):
+        counts["source"] += 1
+        if not rec.get("correct"):
+            continue
+        counts["correct"] += 1
+        trace = _single_problem_trace(rec.get("generation", ""))
+        if trace is None:
+            counts["bad_format"] += 1
+            continue
+        # The record index is the partition index; fall back to a unique ground-truth match.
+        problem = by_index.get(rec.get("index"))
+        if problem is None or gt_key(task.get_ground_truth(problem)) != gt_key(rec.get("ground_truth")):
+            candidates = by_gt.get(gt_key(rec.get("ground_truth")), [])
+            problem = candidates[0] if len(candidates) == 1 else None
+        if problem is None:
+            counts["unmatched"] += 1
+            continue
+        ok, _ = task.check_correctness(task.get_ground_truth(problem), f"<answer>{trace[1]}</answer>")
+        if not ok:
+            counts["regrade_failed"] += 1
+            continue
+        traces.setdefault(problem["index"], (trace, rec))
+
+    solved = [p for p in problems if p["index"] in traces]
+    composed_task = ComposedTask(task)
+
+    records = []
+    missing_traces = 0
+    for record in prompt_records:
+        indices = record["source_indices"]
+        if any(i not in traces for i in indices):
+            missing_traces += 1
+            continue
+        hinted_solutions = {}
+        if fixed_hints and record["hinted_subparts"]:
+            parts = re.split(r"(?:^|\n\n)Solution to Subpart (\d+):\n", record["hint_sequence"])
+            hinted_solutions = {
+                int(i): solution.strip() for i, solution in zip(parts[1::2], parts[2::2])
+            }
+            if set(hinted_solutions) != set(record["hinted_subparts"]):
+                raise ValueError(f"Prompt {record['index']}: hint_sequence does not match hinted_subparts")
+        generation = stitched_composed_generation([traces[i][0] for i in indices], hinted_solutions)
+        correct, metadata = composed_task.check_correctness(record["ground_truth"], generation)
+        if not correct:
+            counts["regrade_failed"] += 1
+            continue
+        sources = [traces[i][1] for i in indices]
+        record.update({
+            "generation": generation,
+            "correct": True,
+            "finish_reason": "stop",
+            "token_count": sum(int(s.get("token_count") or 0) for s in sources),
+            "metadata": metadata,
+            "stitched_from": str(source_path),
+        })
+        records.append(record)
+
+    if output_path is None:
+        output_path = method.dataset_path(data_name, split_name, desc="stitched")
+    save_json(output_path, records)
+    print(f"{split_name}: {counts['correct']}/{counts['source']} source generations correct; "
+          f"dropped {counts['bad_format']} badly formatted, {counts['unmatched']} unmatched, "
+          f"{counts['regrade_failed']} failing re-grade")
+    print(f"{len(solved)}/{len(problems)} problems solved; {rounds} round(s) -> "
+          f"{len(records)} stitched K={k} datapoints saved to {output_path}")
+    print(f"Skipped {missing_traces} fixed prompt datapoints missing correct source traces")
+    return output_path
+
+
 def _create_verification_data_method_c(
     task_name: str,
     generations_path: Path,
@@ -511,9 +863,8 @@ def _create_verification_data_method_c(
 ) -> Path:
     """Build verifier prompts for method_c from single representative solves.
 
-    Unlike method_a, there is no aggregation across samples: each training
-    example is one representative solve attempt, and the ground truth is
-    simply whether that attempt was correct (1) or not (0). The input can be
+    Each training example is one representative solve attempt, and the ground
+    truth is simply whether that attempt was correct (1) or not (0). The input can be
     either shape `generations_path` points at:
       - an `evaluate --num-samples N` results file (e.g. from
         `create_verification_data --run-solver`): one representative sample
@@ -636,20 +987,18 @@ def _create_verification_data_method_a(
     output_path: Path | None,
     method_name: str,
     num_samples: int,
-    threshold: float,
+    source_prompts_path: Path | None = None,
+    source_template: str | None = None,
 ) -> Path:
-    """Build predictor SFT data from a multi-sample solver aggregate.
+    """Build one predictor SFT example per solver rollout.
 
-    Each record's label is a pass-rate threshold: 1 if the solver answered
-    correctly in at least `threshold` of its `num_samples` rollouts, else 0.
+    Rollouts from the same problem/hint prompt share the predictor input,
+    but each target is that rollout's own correctness (1 or 0).
     """
     if output_path is None:
         raise ValueError("--output is required for method_name != 'method_c'")
     if num_samples < 1:
         raise ValueError(f"num_samples must be positive, got {num_samples}")
-    if not 0 <= threshold <= 1:
-        raise ValueError(f"threshold must be between 0 and 1, got {threshold}")
-
     task = get_task(task_name)
     method = Method.load(method_name, task_name)
     template = method.load_template(task_name, "sft")
@@ -657,31 +1006,45 @@ def _create_verification_data_method_a(
     # `evaluate --num-samples N` (the --run-solver path) writes a results dict
     # with a "details" list, one entry per problem, each carrying every raw
     # sample and its own correctness under "samples"/"n_samples"/"n_correct".
-    # A flat list is the older `generate`-produced aggregate (one best sample
-    # per problem, no raw per-sample record) -- still accepted for anyone
-    # pointing --generations at a file built that way.
     if isinstance(generations, dict) and "details" in generations:
         generations = generations["details"]
 
+    source_prompts = None
     records = []
     positives = 0
     for source in generations:
         index = source.get("index")
         actual_samples = source.get("num_samples", source.get("n_samples"))
         correct_samples = source.get("num_correct_samples", source.get("n_correct"))
-        raw_samples = source.get("samples")  # per-sample generation + correctness, when available
+        raw_samples = source.get("samples")
 
         if actual_samples != num_samples:
             raise ValueError(
                 f"Index {index}: expected num_samples={num_samples}, "
                 f"got {actual_samples!r}"
             )
+        if not isinstance(raw_samples, list) or len(raw_samples) != num_samples:
+            raise ValueError(
+                f"Index {index}: expected {num_samples} individual samples with "
+                "correctness flags; regenerate with evaluate --num-samples "
+                f"{num_samples} (or --run-solver)"
+            )
+        for sample_index, sample in enumerate(raw_samples):
+            if not isinstance(sample, dict) or not isinstance(sample.get("correct"), bool):
+                raise TypeError(
+                    f"Index {index}, sample {sample_index}: missing/invalid 'correct' flag"
+                )
         if (
             not isinstance(correct_samples, int)
             or not 0 <= correct_samples <= actual_samples
         ):
             raise ValueError(
                 f"Index {index}: invalid num_correct_samples={correct_samples!r}"
+            )
+        if sum(sample["correct"] for sample in raw_samples) != correct_samples:
+            raise ValueError(
+                f"Index {index}: num_correct_samples={correct_samples} does not match "
+                "individual sample correctness"
             )
 
         pass_rate = correct_samples / actual_samples
@@ -697,6 +1060,19 @@ def _create_verification_data_method_a(
 
         hint_sequence = source.get("hint_sequence")
         ground_truth = source.get("ground_truth")
+        if hint_sequence is None and source_prompts_path is not None:
+            if source_prompts is None:
+                prompts = load_prompts(source_prompts_path, template=source_template)
+                source_prompts = {prompt["index"]: prompt for prompt in prompts}
+                if len(source_prompts) != len(prompts):
+                    raise ValueError("Cannot recover hint sequences: duplicate prompt indices")
+            original = source_prompts.get(index)
+            if original is None or any(
+                original.get(key) != source.get(key)
+                for key in ("source_index", "hint_level", "ground_truth", "split")
+            ):
+                raise ValueError(f"Index {index}: original prompt metadata does not match solver result")
+            hint_sequence = original.get("hint_sequence")
         if hint_sequence is None:
             raise ValueError(f"Index {index}: missing hint_sequence")
         if not isinstance(ground_truth, dict):
@@ -708,31 +1084,28 @@ def _create_verification_data_method_a(
             rendered_template,
             include_assistant_prefix=False,
         )
-        label = int(pass_rate >= threshold)
-        positives += label
-        record = {
-            "index": index,
-            "source_index": source.get("source_index", index),
-            "hint_level": source.get("hint_level"),
-            "hint_sequence": hint_sequence,
-            "prompt": prompt,
-            "generation": f"<answer>{label}</answer>",
-            "label": label,
-            # This completion is the gold classification label, so both classes
-            # are valid SFT examples and pass the existing task-level filter.
-            "correct": True,
-            "pass_rate": pass_rate,
-            "num_correct_samples": correct_samples,
-            "num_samples": actual_samples,
-            "variant": source.get("variant", "unknown"),
-            "split": source.get("split"),
-        }
-        if raw_samples is not None:
-            # Keeps the label auditable against the rollouts it was computed
-            # from: each entry is one of the solver's N samples with its own
-            # generation text and correctness flag.
-            record["solver_samples"] = raw_samples
-        records.append(record)
+        for sample_index, sample in enumerate(raw_samples):
+            label = int(sample["correct"])
+            positives += label
+            records.append({
+                "index": len(records),
+                "prompt_index": index,
+                "source_index": source.get("source_index", index),
+                "sample_index": sample_index,
+                "hint_level": source.get("hint_level"),
+                "hint_sequence": hint_sequence,
+                "prompt": prompt,
+                "generation": f"<answer>{label}</answer>",
+                "label": label,
+                # Both classes are gold SFT targets, even when the solver failed.
+                "correct": True,
+                "solver_sample": sample,
+                "pass_rate": pass_rate,
+                "num_correct_samples": correct_samples,
+                "num_samples": actual_samples,
+                "variant": source.get("variant", "unknown"),
+                "split": source.get("split"),
+            })
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     save_json(output_path, records)
@@ -749,7 +1122,6 @@ def create_verification_data(
     output_path: Path | None = None,
     method_name: str = "method_a",
     num_samples: int = 10,
-    threshold: float = 0.5,
     sft_fraction: float = 0.1,
     seed: int = 42,
     run_id: str | None = None,
@@ -771,7 +1143,10 @@ def create_verification_data(
     solver_use_async: bool = False,
     solver_seed: int = 42,
 ) -> Path:
-    """Convert multi-sample solver aggregates into binary predictor SFT data.
+    """Convert solver rollouts into binary predictor data.
+
+    Method A retains every rollout as a separate SFT example, labeled by
+    its correctness, not a threshold on the prompt's aggregate pass rate.
 
     When `run_solver` is set, the multi-sample solver aggregate isn't read
     from disk -- it's produced first by evaluating `num_samples` rollouts per
@@ -781,9 +1156,8 @@ def create_verification_data(
     feeds straight into the label-building logic below. `evaluate` (unlike
     `generate`) keeps every one of the N raw samples and its individual
     correctness rather than collapsing to one representative sample, which is
-    exactly the per-sample signal the predictor's pass-rate label is built
-    from -- and those raw samples are carried into the output records here too,
-    so the label stays auditable against the rollouts that produced it.
+    exactly the per-sample signal Method A's labels are built from. Each
+    output record retains its solver sample so the label stays auditable.
     """
     if run_solver:
         if generations_path is not None:
@@ -857,7 +1231,11 @@ def create_verification_data(
             output_path=output_path,
             method_name=method_name,
             num_samples=num_samples,
-            threshold=threshold,
+            source_prompts_path=(
+                solver_method.formatted_path(resolved_data_name, solver_split)
+                if run_solver else None
+            ),
+            source_template=solver_method.load_template(task_name, "rl") if run_solver else None,
         )
     else:
         raise ValueError(f"Unsupported method_name: {method_name!r}")
@@ -936,10 +1314,9 @@ def generate_tree(
     Root step (i == 0): runs the solver (`evaluate`) on the prompts already
     created for this method/split -- no hints or other method-specific
     machinery here, just `num_samples` independent rollouts per existing
-    prompt. Each prompt's label is a pass-rate threshold exactly like
-    `create_verification_data`'s method_a (1 if pass_rate >= threshold, else
-    0), but the recorded "generation" is the bare label ("0"/"1"), not
-    method_a's `<answer>{label}</answer>` completion -- there is no predictor
+    prompt. Each prompt's label is a pass-rate threshold (1 if pass_rate >=
+    threshold, else 0), and the recorded "generation" is the bare label
+    ("0"/"1"), not method_a's `<answer>{label}</answer>` completion -- there is no predictor
     template involved here, just the raw rollouts and their aggregate label.
     One of the root's `num_samples` rollouts is also picked uniformly at
     random (not conditioned on correctness) as this datapoint's single
