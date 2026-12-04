@@ -1,6 +1,6 @@
 #!/bin/bash
 # Usage: bash launch_scripts/run_train_a.sh <task> <model_short_name> <hf_base_model> <data_name>
-# The HF model argument (and launcher's fifth argument) are unused.
+# The HF model argument and launcher's arguments 5..9 are unused.
 # AC_RUN_ID selects the trained AC run; defaults to the model short name.
 
 set -euo pipefail
@@ -55,11 +55,24 @@ for SPLIT in train val; do
     --solver-run-id "${AC_RUN_ID}" \
     --solver-split "${SOLVER_SPLIT}" \
     --solver-async \
+    --solver-tensor-parallel-size "${SOLVER_TENSOR_PARALLEL_SIZE:-1}" \
     --num-samples "${NUM_SAMPLES}" \
     --output "${DS_DIR}/sft_${SPLIT}__method_a__${AC_RUN_ID}.json"
 done
 
-python -m pipeline train_sft \
+SFT_ARGS=(--batch-size "${SFT_BATCH_SIZE:-4}"
+          --gradient-accumulation-steps "${SFT_GRADIENT_ACCUMULATION_STEPS:-4}")
+if [[ -n "${SFT_MODEL_DTYPE:-}" ]]; then
+  SFT_ARGS+=(--model-dtype "${SFT_MODEL_DTYPE}")
+fi
+
+SFT_COMMAND=(python -m pipeline)
+if (( ${SFT_NPROC_PER_NODE:-1} > 1 )); then
+  SFT_COMMAND=(python -m torch.distributed.run --standalone
+               --nproc-per-node "${SFT_NPROC_PER_NODE}" --module pipeline)
+fi
+
+"${SFT_COMMAND[@]}" train_sft \
   --task "${TASK}" \
   --method method_a \
   --run-id "${AC_RUN_ID}" \
@@ -67,4 +80,5 @@ python -m pipeline train_sft \
   --data-name "${DATA_NAME}" \
   --dataset "${DS_DIR}/sft_train__method_a__${AC_RUN_ID}.json" \
   --eval-dataset "${DS_DIR}/sft_val__method_a__${AC_RUN_ID}.json" \
-  --completion-only-loss
+  --completion-only-loss \
+  "${SFT_ARGS[@]}"

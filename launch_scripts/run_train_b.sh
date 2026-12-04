@@ -2,8 +2,9 @@
 # Generic train_sft + train_rl runner for one (task, model) combo, using the
 # baseline method and the math_o1 data/models namespace.
 #
-# Usage: bash run_train_b.sh <task> <model_short_name> <hf_base_model> <data_name> [alpha] [base]
-#   e.g. bash run_train_b.sh math qwen2.5-1.5b Qwen/Qwen2.5-1.5B sql_conceptual 0.5 0.1
+# Usage: bash run_train_b.sh <task> <model_short_name> <hf_base_model> <data_name> [success_update_backbone] [compose_k] [alpha] [base] [sft_data_desc]
+#   e.g. bash run_train_b.sh math qwen2.5-1.5b Qwen/Qwen2.5-1.5B sql_conceptual true 2 0.5 0.1 ""
+# Arguments 5, 6 and 9 are unused.
 # alpha (default 0.5) is hint_penalty_alpha for the quadratic hint penalty and
 # base (default 0.1) is hint_penalty_base, a fixed cost once any hint is used.
 # Both are embedded in the RL run id as _quad-a<alpha>_b<base>.
@@ -14,8 +15,8 @@ TASK="$1"
 MODEL="$2"
 HF_MODEL="$3"
 DATA_NAME="$4"
-ALPHA="${5:-0.5}"
-BASE="${6:-0.1}"
+ALPHA="${7:-0.5}"
+BASE="${8:-0.1}"
 RUN_ID="${MODEL}"
 
 # Qwen3 ships <think>/</think> as atomic special tokens (151667/151668) that a

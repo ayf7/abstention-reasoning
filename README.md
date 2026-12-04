@@ -204,6 +204,14 @@ It writes datasets to `data/<data-name>/sft_datasets/sft_{train,val}__method_a__
 and the predictor to `models/<data-name>/method_a_sft/<ac-run-id>/model`.
 Existing solver evaluations are reused.
 
+For local Math training, `bash launch_scripts/run_train_a_local.sh` runs the
+dated 3B/4B AC models on GPU pairs 0-1/2-3, with per-run logs under `method_a_sft/`.
+Edit the model/GPU settings in that script. Local SFT loads BF16 weights
+(`--model-dtype bfloat16`) and uses two-process distributed training with
+per-device batch size 1 and 8 accumulation steps;
+all parameters are trained, and the effective batch remains 16. W&B logging
+defaults to offline. The standard runner's loading/batch defaults are unchanged.
+
 To submit through the Bonete training launcher, select the task, data name,
 and models in `launch_train_jobs.sh`, and set `RUN_TRAIN_SCRIPT="run_train_a.sh"`
 there. The launcher passes the selected runner to `submit_train_template.yaml`;
@@ -303,6 +311,123 @@ and evaluate need `--async`; evaluate reports hint and malformed rates.
 MODE=composed_hints bash launch_scripts/run_sft_data.sh math Qwen/Qwen3-14B 2
 METHOD=method_b_composed bash launch_scripts/run_train_composer.sh math qwen2.5-3b Qwen/Qwen2.5-3B math_o3 2
 ```
+
+### Method E: prefix-success training
+
+`method_e` (countdown, math, SQL) uses Method AC's fixed-hint prompts, expanded
+over every hint level on every split. RL keeps the baseline correctness reward,
+GRPO update, KL settings, and rollout count (`--n-samples`, default 8), adding
+`success_loss_weight * BCE` for a sigmoid readout of the final hidden state after
+every `success_interval` generated response tokens. Each prediction point
+uses that rollout's raw `correct` label, not its format reward or GRPO advantage.
+BCE is averaged over prediction points within each rollout, then over rollouts.
+Responses shorter than the interval contribute zero auxiliary loss.
+
+```bash
+python -m pipeline train_rl --task math --data-name math_o3 --method method_e \
+    --run-id qwen2.5-1.5b \
+    --base-model models/math_o1/baseline_rl/qwen2.5-1.5b/model \
+    --success-loss-weight 0.1 --success-interval 10 \
+    --no-success-update-backbone
+```
+
+By default, BCE updates both the head and backbone. With
+`--no-success-update-backbone`, its hidden states are detached: only BCE's
+backbone gradients are removed; RL still trains the backbone normally. Set
+`--success-loss-weight 0` to ablate BCE. No duplicated prefix examples, extra
+rollouts, or special tokens are needed. Loss, prediction-point accuracy, Brier score,
+and label rate are logged under `actor/success_*`.
+
+Method E's W&B `important/` section contains only four validation policy metrics:
+
+| Metric under `important/val/success_policy/` | Definition |
+|---|---|
+| `accuracy_at_0` | Correct accepted zero-hint answers divided by all problems |
+| `precision_at_0` | Correct accepted zero-hint answers divided by accepted zero-hint answers |
+| `final_accuracy` | Accuracy after applying the stop-and-restart policy through available hint levels |
+| `mean_hints` | Mean final hint level reached by that policy |
+
+At each validation, replay the policy on the full continuations already sampled
+at every hint level: accept a completed answer, otherwise restart with the next
+hint if any interval prediction is below the threshold. At the maximum available
+hint level, always finish. Choose the threshold maximizing
+`(accuracy_at_0 + precision_at_0) / 2`; ties favor higher `accuracy_at_0`, then
+the lower threshold. Thresholds accepting no zero-hint answers are excluded
+because precision is undefined. The selected threshold is logged separately at
+`val/success_policy/threshold`. Selection searches every distinct zero-hint
+acceptance boundary; the secondary accuracy-vs-hints chart uses a 0.01-spaced
+threshold sweep plus the selected threshold.
+
+Replay groups records by `(data_source, source_index)`. With multiple validation
+samples per prompt, the nth sample at each hint level forms one simulated run.
+All problems must have complete hint chains and equal sample counts at every
+level; missing chains (including ones removed by overlong-prompt filtering)
+fail explicitly rather than silently biasing the denominator. No extra rollouts
+are generated. These are validation-tuned operating points, not unbiased test
+results: freeze the chosen threshold before final held-out evaluation. This
+simulates controller decisions, not actual early cancellation of generation.
+
+Success reporting also computes scalar diagnostics under `actor/success/<bucket>/` and
+`val/success/<bucket>/`, for `overall`, `tokens_1_100`, `tokens_101_200`,
+`tokens_201_400`, `tokens_401_800`, and `tokens_801_plus`. Each bucket reports
+`prob_correct` and `prob_incorrect` (mean predicted success probability grouped
+by final correctness) and `brier`. Means first average the sampled
+prediction points within each trajectory, then contributing trajectories;
+empty groups omit their probability/Brier values rather than logging zero.
+Positions count valid generated response tokens, not prompt or padding tokens.
+W&B displays these in `success_diagnostics/`: one paired correct/incorrect
+probability chart per bucket and one Brier chart across buckets, separately for
+training and validation, plus one validation accuracy-vs-hints threshold-sweep
+chart. The bucket scalars are replaced by these charts in W&B to avoid duplicate
+graphs; other logging backends retain the scalars. Chart histories are saved in
+`success_diagnostics_history.json` in the checkpoint directory for resume.
+Trajectory and prediction-point counts are not logged.
+
+For Method AC/E, hint-grouped metrics (`precision/hints_*` and
+`rollout/num_hints/*`, including validation) use the
+input's stored `hint_level`, not generated hint exchanges. Their
+`val/accuracy/hint_0` is accuracy within zero-hint prompts. Method B retains
+rollout-exchange counts and its zero-hint success rate over all rollouts.
+This reporting choice does not change rewards.
+Method B/AC retain their existing `important/` selections; Method E's input-level
+metrics remain outside `important/` and are distinct from threshold-policy metrics.
+Training reporting reuses the pre-update log-probability forward pass;
+held-out reporting runs an additional actor scoring pass at each validation.
+Statistics are aggregated across all microbatches, workers, and validation batches.
+
+### Method F: classifier-only second stage
+
+`method_f` starts from a **trained Method AC RL checkpoint**, freezes the entire
+solver (including its LM head), and trains only the prefix-success head with BCE.
+There is no policy-gradient, KL, or entropy loss, and no additional SFT stage.
+It uses the full `rl_train`/`rl_val` splits, expanded over every available hint
+level, with the same success diagnostics and threshold-policy replay as Method E.
+Defaults are **100 steps**, validation every **20 steps**, BCE weight **1**, and
+one prediction every **50 generated tokens**. Joint/backbone training is rejected.
+By default the exported model uses the final step, not a checkpoint selected by
+solver accuracy (the solver is frozen); `--save-best` can opt back into selection.
+
+```bash
+bash launch_scripts/run_train_f.sh countdown qwen2.5-3b \
+    models/countdown/method_ac_rl/<trained-run>/model countdown
+```
+
+The launcher creates missing train/validation prompts. For direct CLI use, pass
+`--base-model <trained-ac-model>` to `python -m pipeline train_rl --method method_f`;
+without an explicit model, it looks up `method_ac_rl/<run-id>/model`. Training
+steps, validation frequency, and prediction interval remain overridable via
+`--total-steps`, `--test-freq`, and `--success-interval`.
+
+The head is included in resumable FSDP checkpoints. HF exports store it separately
+in `prefix_success/head.safetensors`, keeping ordinary vLLM LM loading and weight
+sync unchanged. To read success probabilities with a Transformers model, call
+`verl.utils.prefix_success.attach_success_head(model, model_path=export_path)`
+after loading it, then use `output.success_logits.sigmoid()`. Adaptive hint
+acquisition at inference is not implemented yet.
+
+This path currently requires full-parameter FSDP/FSDP2 training with synchronous
+vLLM rollouts, no interactive hint loop, and no fused LM-head/Liger kernels;
+unsupported configurations fail explicitly.
 
 ## Commands
 

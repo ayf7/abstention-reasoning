@@ -3,6 +3,7 @@
 #
 # Usage: bash run_train_e.sh <task> <model_short_name> <hf_base_model> <data_name> <success_update_backbone>
 # The fifth argument is true (joint BCE) or false (head-only BCE).
+# Launcher's arguments 6..9 (K, alpha, base, SFT suffix) are unused.
 # The third argument is retained for compatibility with run_train_ac.sh but unused.
 
 set -euo pipefail

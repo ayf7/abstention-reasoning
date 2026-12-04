@@ -4,6 +4,7 @@
 #
 # Usage: bash run_train.sh <task> <model_short_name> <hf_base_model> <data_name>
 #   e.g. bash run_train.sh math qwen2.5-1.5b Qwen/Qwen2.5-1.5B sql_conceptual
+# Launcher's arguments 5..9 (backbone, K, alpha, base, SFT suffix) are unused.
 
 set -euo pipefail
 
