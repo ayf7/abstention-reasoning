@@ -39,3 +39,14 @@ data-mover-password
 data/*
 !data/countdown_o2/
 !data/math_o2/
+
+# Launch scripts and notebooks: only the vetted ones below are tracked; the rest
+# belong to other branches and stay on disk, untracked.
+launch_scripts/*
+!launch_scripts/run_pipeline_no_hint_reference.sh
+!launch_scripts/run_pipeline_hint_reference.sh
+!launch_scripts/lib/
+launch_scripts/lib/*
+!launch_scripts/lib/method_paths.sh
+misc_nbs/*
+!misc_nbs/eval.ipynb
