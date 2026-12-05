@@ -1,3 +1,5 @@
 template_variant: method_c_predictors_rl
 reward_function: compute_score
 reward_kwargs: {}
+# RL loop: verl/recipe/methods/method_c.py
+rl_method: method_c

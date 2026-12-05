@@ -250,18 +250,19 @@ class Tracking:
                 else:
                     logger_instance.log(data=data, step=step)
 
-    def __del__(self):
-        if "wandb" in self.logger:
-            self.logger["wandb"].finish(exit_code=0)
-        if "swanlab" in self.logger:
-            self.logger["swanlab"].finish()
-        if "vemlp_wandb" in self.logger:
-            self.logger["vemlp_wandb"].finish(exit_code=0)
-        if "tensorboard" in self.logger:
-            self.logger["tensorboard"].finish()
+    def finish(self):
+        """Flush and close initialized backends once before the trainer exits."""
+        if getattr(self, "_finished", False):
+            return
+        self._finished = True
+        loggers = getattr(self, "logger", {})
+        for backend in ("wandb", "swanlab", "vemlp_wandb", "tensorboard", "clearml"):
+            if backend in loggers:
+                kwargs = {"exit_code": 0} if backend in ("wandb", "vemlp_wandb") else {}
+                loggers[backend].finish(**kwargs)
 
-        if "clearnml" in self.logger:
-            self.logger["clearnml"].finish()
+    def __del__(self):
+        self.finish()
 
 
 class ClearMLLogger:

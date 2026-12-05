@@ -1,0 +1,6 @@
+template_variant: method_c_self
+abstain: after_think
+# RL settings live in verl/recipe/methods/abstain_grpo.py.
+rl_method: abstain_grpo
+rl_params:
+  abstain_position_allowed: after_think

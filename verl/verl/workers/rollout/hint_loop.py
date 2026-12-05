@@ -77,6 +77,54 @@ _VALID_REQUEST_RE = re.compile(re.escape(VALID_REQUEST))
 # Composed hint methods name the subpart: <request>i</request>, 1 <= i <= K.
 _SUBPART_REQUEST_RE = re.compile(r"<request>(\d+)</request>")
 _ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
+_LEADING_THINK_RE = re.compile(r"^\s*<think>")
+
+# What a forced commit opens the response with (method_a_self v3). The newline is part of
+# it because the model writes "<think>\n" as '<th', 'ink', '>\n': '>' followed by '\n' is
+# a split it never produces.
+FORCED_COMMIT = "<think>\n"
+
+# What the self-abstention models write between </think> and their answer or <abstain>.
+# It merges into the </think> token ('>\n'), so the two branches differ only inside the tag.
+AFTER_THINK = "\n"
+
+
+def locate(tokenizer, ids: Sequence[int], tag: str) -> Optional[Tuple[int, int]]:
+    """Token span [start, end) of the first ``tag`` in the decoded ``ids``, or None.
+
+    Searched in text, not token ids: a sampled tag need not use the tokenizer's own
+    split of it. ``start`` is the token holding the tag's first character, ``end``
+    the first prefix length whose decoding holds the whole tag.
+    """
+    at = tokenizer.decode(ids).find(tag)
+    if at < 0:
+        return None
+
+    def first(chars: int, lo: int) -> int:
+        hi = len(ids)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if len(tokenizer.decode(ids[:mid])) >= chars:
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
+
+    start = first(at + 1, 0) - 1
+    return start, first(at + len(tag), start + 1)
+
+
+def reopen(tokenizer, ids: Sequence[int], tag: str, tail: str) -> Tuple[List[int], int]:
+    """``ids`` cut right after their first ``tag``, then ``tail``, and where that boundary starts.
+
+    The text from the token holding the tag's first character on is tokenized again with
+    ``tail`` appended, so the boundary splits as the model writes it. Returns (new ids,
+    index of the first new token).
+    """
+    start, end = locate(tokenizer, ids, tag)
+    text = tokenizer.decode(ids[start:end])
+    text = text[:text.index(tag) + len(tag)]
+    return list(ids[:start]) + list(tokenizer(text + tail, add_special_tokens=False)["input_ids"]), start
 
 
 def hint_injection(hint_text: str, nested: bool) -> str:
@@ -141,15 +189,26 @@ class HintLoopConfig:
     # <request>i</request>, served with hints[i-1] (that subpart's solution).
     # A subpart already served gets "No more hints available." instead.
     subpart_requests: int = 0
+    # Composed methods without requests: K numbered answer tags, no subpart hints.
+    composed_k: int = 0
+    # The model writes its answer or <abstain> after </think> (method_c_self): a truncated
+    # rollout gets "</think>" + AFTER_THINK closed for it and then chooses.
+    decide_after_think: bool = False
+    # No assistant prefix (abstain before_think): the response opens <think> itself.
+    opens_think: bool = False
+
+    @property
+    def num_answers(self) -> int:
+        return self.subpart_requests or self.composed_k
 
     @property
     def answer_open(self) -> str:
         """Tag a forced answer starts with: composed answers run <answer_1>..<answer_K>."""
-        return "<answer_1>" if self.subpart_requests else "<answer>"
+        return "<answer_1>" if self.num_answers else "<answer>"
 
     @property
     def answer_close(self) -> str:
-        return f"</answer_{self.subpart_requests}>" if self.subpart_requests else "</answer>"
+        return f"</answer_{self.num_answers}>" if self.num_answers else "</answer>"
 
 
 @dataclass
@@ -510,7 +569,9 @@ class HintLoop:
             # produced "</answer></answer>", which the structure validator
             # rejects -- the forced answers were scored 0 for being malformed,
             # the exact failure this forcing exists to prevent.
-            if self.tokenizer.decode(gen.token_ids).rstrip().endswith(self.config.answer_close):
+            text = self.tokenizer.decode(gen.token_ids)
+            if text.rstrip().endswith(self.config.answer_close) or (
+                    self.config.decide_after_think and "<abstain>" in text):
                 st.think_truncated = 1.0
             else:
                 st.append(self._closing_tokens, trainable=False)
@@ -520,18 +581,90 @@ class HintLoop:
         self._sample_log(8, lambda: f"Forced an answer for {len(targets)} truncated rollout(s)")
         return len(targets)
 
+    def force_commit(self, states: Sequence[RolloutState]) -> None:
+        """Open every rollout with an injected FORCED_COMMIT, so none abstains before thinking."""
+        tokens = self._encode(FORCED_COMMIT)
+        for st in states:
+            st.append(tokens, trainable=False)
+
+    def abstain_branches(self, states: Sequence[RolloutState], position: str, k: int) -> List[List[str]]:
+        """k completions of the commit branch, per rollout.
+
+        Returns, per rollout, the full response text of each branch (empty when it
+        has none). These are scored, not trained on.
+
+        ``after_think``: every rollout that closed </think>, whatever it wrote next.
+        Its branches answer: config.answer_open is opened after </think> and gets the answer budget.
+        ``mid_think``: only rollouts that abstained while thinking. Their branches continue
+        the thought from just before <abstain>, under the same think budget, and
+        may still abstain later; truncated branches get a forced answer.
+        """
+        if position not in ("after_think", "mid_think"):
+            raise ValueError(f"abstain branches need after_think or mid_think, not {position!r}")
+        out: List[List[str]] = [[] for _ in states]
+        branches: List[Tuple[int, RolloutState]] = []
+        answer_targets: List[Tuple[int, List[int]]] = []
+        for st in states:
+            generated = [t for seg in st.partials[1:] for t in seg]
+            if position == "after_think":
+                if locate(self.tokenizer, generated, "</think>") is None:
+                    continue
+                prefix, _ = reopen(self.tokenizer, generated, "</think>", AFTER_THINK + self.config.answer_open)
+                answer_targets.append((st.index, prefix))
+            else:
+                tag = locate(self.tokenizer, generated, "<abstain>")
+                if tag is None or locate(self.tokenizer, generated[:tag[0]], "</think>") is not None:
+                    continue  # no mid-think decision
+                prefix = generated[:tag[0]]
+                for _ in range(k):
+                    b = RolloutState(index=st.index, prompt_ids=list(st.prompt_ids) + prefix, hints=[])
+                    b.response_len = len(prefix)
+                    branches.append((st.index, b))
+        by_index = {st.index: st for st in states}
+
+        if answer_targets:
+            prompts = [list(by_index[i].prompt_ids) + prefix for i, prefix in answer_targets for _ in range(k)]
+            gens = self.engine.generate_batch(prompts, [self.config.answer_budget] * len(prompts), mode="answer")
+            for j, gen in enumerate(gens):
+                i, prefix = answer_targets[j // k]
+                text = self.tokenizer.decode(prefix + list(gen.token_ids))
+                out[i].append(text if text.rstrip().endswith(self.config.answer_close) else text + self.config.answer_close)
+
+        if branches:
+            bstates = [b for _, b in branches]
+            self.run_rounds(bstates)
+            self.force_answers(bstates)
+            for i, b in branches:
+                prefix = b.prompt_ids[len(by_index[i].prompt_ids):]
+                out[i].append(self.tokenizer.decode(prefix + [t for seg in b.partials[1:] for t in seg]))
+        return out
+
     def answer_scaffold(self, text: str) -> Optional[str]:
         """Text to append so a truncated rollout can open a valid <answer>.
 
         Returns None when the rollout cannot be rescued, in which case it is
         left truncated and scores zero exactly as it did before.
         """
+        scaffold = self._answer_scaffold(
+            _LEADING_THINK_RE.sub("", text, count=1) if self.config.opens_think else text)
+        if scaffold is not None and self.config.decide_after_think:
+            # Let the model choose between its answer and <abstain> after </think>.
+            for tail in ("\n\n" + self.config.answer_open, "\n" + self.config.answer_open):
+                if scaffold.endswith(tail):
+                    return scaffold[:-len(tail)] + AFTER_THINK
+        return scaffold
+
+    def _answer_scaffold(self, text: str) -> Optional[str]:
         # A <request> with anything inside is unrecoverable: the validator
         # rejects the response on a tightness check before it parses any tags.
         if self.config.subpart_requests:
             k = self.config.subpart_requests
             valid = sum(1 <= int(m) <= k for m in _SUBPART_REQUEST_RE.findall(text))
             if text.count("<request>") != valid:
+                return None
+            return self._answer_scaffold_composed(text)
+        if self.config.composed_k:
+            if "<request>" in text:
                 return None
             return self._answer_scaffold_composed(text)
         if text.count("<request>") != len(_VALID_REQUEST_RE.findall(text)):

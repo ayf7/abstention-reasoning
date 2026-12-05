@@ -123,6 +123,9 @@ def make_loop(engine, **overrides):
         answer_budget=overrides.pop("answer_budget", 0),
         nested_request=overrides.pop("nested_request", False),
         subpart_requests=overrides.pop("subpart_requests", 0),
+        composed_k=overrides.pop("composed_k", 0),
+        decide_after_think=overrides.pop("decide_after_think", False),
+        opens_think=overrides.pop("opens_think", False),
     )
     assert not overrides, f"unknown overrides: {overrides}"
     return HintLoop(engine=engine, tokenizer=TOKENIZER, config=config)
@@ -516,3 +519,81 @@ def test_continuous_keeps_more_work_in_flight_than_rounds():
     assert round_engine.batch_sizes[-1] < 64 // 4
     # Continuous: every rollout is submitted before the first step returns.
     assert cont_engine.max_concurrent == 64
+
+
+# ---------------------------------------------------------------- self-abstention
+
+
+def tape(st):
+    return TOKENIZER.decode(st.tokens()[len(st.prompt_ids):])
+
+
+def test_decide_after_think_truncation_closes_think_and_lets_the_model_choose():
+    script = {0: ["x" * 300], 1: ["y" * 300]}
+    answers = {0: "<abstain>", 1: "<answer>42</answer>"}
+    states, _, _ = run("run_rounds", script, answers=answers, max_hints=0, max_turns=1,
+                       max_response_len=120, answer_budget=32, decide_after_think=True)
+    assert tape(states[0]) == "x" * 120 + "\n</think>\n<abstain>"
+    assert tape(states[1]) == "y" * 120 + "\n</think>\n<answer>42</answer>"
+    assert [s.think_truncated for s in states] == [1.0, 1.0]
+    assert [s.answer_truncated for s in states] == [0.0, 0.0]
+
+
+def test_truncation_opens_answer_by_default():
+    states, _, _ = run("run_rounds", {0: ["x" * 300]}, max_hints=0, max_turns=1,
+                       max_response_len=120, answer_budget=32)
+    assert tape(states[0]) == "x" * 120 + "\n</think>\n\n<answer>42</answer>"
+
+
+def test_truncation_after_a_self_opened_think_block():
+    # before_think methods have no assistant prefix: the model opens <think> itself.
+    states, _, _ = run("run_rounds", {0: ["<think>" + "x" * 300]}, max_hints=0, max_turns=1,
+                       max_response_len=120, answer_budget=32, opens_think=True)
+    assert tape(states[0]).endswith("\n</think>\n\n<answer>42</answer>")
+    assert states[0].forced == 1.0
+
+
+def test_force_commit_injects_untrained_think():
+    engine = ScriptedEngine({0: ["go</think>\n\n<answer>1</answer>"]})
+    loop = make_loop(engine, max_hints=0, max_turns=1)
+    states = loop.make_states([prompt_for(0)], [[]])
+    loop.force_commit(states)
+    loop.run_rounds(states)
+    assert tape(states[0]).startswith("<think>\ngo</think>")
+    assert states[0].masks[0] == [0] * len("<think>\n")
+
+
+def test_after_think_branches_cover_every_rollout_that_closed_thinking():
+    script = {0: ["a</think>\n\n<abstain>"], 1: ["b</think>\n\n<answer>1</answer>"], 2: ["c" * 300]}
+    states, loop, _ = run("run_rounds", script, max_hints=0, max_turns=1, max_response_len=120)
+    loop.config.answer_budget = 32
+    out = loop.abstain_branches(states, "after_think", 2)
+    assert out[0] == ["a</think>\n<answer>42</answer>"] * 2
+    assert out[1] == ["b</think>\n<answer>42</answer>"] * 2
+    assert out[2] == []  # never closed </think>
+
+
+def test_composed_decide_after_think_truncation_closes_think_only():
+    states, _, _ = run("run_rounds", {0: ["x" * 300]}, answers={0: "<abstain>"}, max_hints=0,
+                       max_turns=1, max_response_len=120, answer_budget=32, decide_after_think=True,
+                       composed_k=2)
+    assert tape(states[0]) == "x" * 120 + "\n</think>\n<abstain>"
+    assert states[0].think_truncated == 1.0 and states[0].answer_truncated == 0.0
+
+
+def test_composed_after_think_branches_answer_every_subpart():
+    script = {0: ["a</think>\n\n<abstain>"]}
+    states, loop, _ = run("run_rounds", script, answers={0: "4</answer_1><answer_2>5</answer_2>"},
+                          max_hints=0, max_turns=1, composed_k=2)
+    loop.config.answer_budget = 64
+    out = loop.abstain_branches(states, "after_think", 1)
+    assert out[0] == ["a</think>\n<answer_1>4</answer_1><answer_2>5</answer_2>"]
+
+
+def test_mid_think_branches_continue_from_before_the_abstain():
+    engine = ScriptedEngine({0: ["thinking<abstain>", "more</think>\n<answer>7</answer>"]})
+    loop = make_loop(engine, max_hints=0, max_turns=1, answer_budget=32)
+    states = loop.make_states([prompt_for(0)], [[]])
+    loop.run_rounds(states)
+    out = loop.abstain_branches(states, "mid_think", 1)
+    assert out[0] == ["thinkingmore</think>\n<answer>7</answer>"]

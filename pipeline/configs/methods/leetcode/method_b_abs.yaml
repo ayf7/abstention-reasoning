@@ -1,0 +1,4 @@
+template_variant: method_b_abs
+abstain: mid_think
+# RL settings live in verl/recipe/methods/method_b_abs.py.
+rl_method: method_b_abs

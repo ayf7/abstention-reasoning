@@ -17,6 +17,7 @@ Commands:
     train_rl                    Train RL model using verl (GRPO)
     convert_checkpoint          Convert FSDP/Megatron checkpoint to HuggingFace format
     evaluate                    Evaluate model and compute metrics
+    evaluate_runtime            Benchmark correct LeetCode answers against gold
 
 Examples:
     # List available tasks and methods
@@ -143,6 +144,7 @@ def cmd_create_prompts(args):
         force_json=args.json,
         data_name=args.data_name,
         compose_k=args.compose_k,
+        all_hint_levels=args.all_hint_levels,
     )
 
 
@@ -174,6 +176,7 @@ def cmd_create_verification_data(args):
         solver_gpu_memory_utilization=args.solver_gpu_memory_utilization,
         solver_use_async=args.solver_async,
         solver_seed=args.solver_seed,
+        compose_k=args.compose_k,
     )
 
 
@@ -266,6 +269,7 @@ def cmd_generate(args):
         data_name=args.data_name,
         models_name=args.models_name,
         compose_k=args.compose_k,
+        checkpoint_every=getattr(args, "checkpoint_every", 100),
     )
 
     # A target correct rate turns generation into the phase-3 oversampling loop:
@@ -370,6 +374,18 @@ def cmd_evaluate(args):
         data_name=args.data_name,
         models_name=args.models_name,
         compose_k=args.compose_k,
+        checkpoint_every=getattr(args, "checkpoint_every", 100),
+        no_abstain=args.no_abstain,
+    )
+
+
+def cmd_evaluate_runtime(args):
+    """Compare correct LeetCode answers with gold on runtime tests."""
+    commands.evaluate_runtime(
+        results_path=Path(args.results),
+        data_name=args.data_name,
+        output_path=Path(args.output) if args.output else None,
+        workers=args.workers,
     )
 
 
@@ -531,6 +547,7 @@ def cmd_train_rl(args):
         success_loss_weight=args.success_loss_weight,
         success_interval=args.success_interval,
         success_update_backbone=args.success_update_backbone,
+        rl_method_name=args.rl_method,
         max_ckpt_to_keep=args.max_ckpt_to_keep,
         data_name=args.data_name,
         models_name=args.models_name,
@@ -604,6 +621,9 @@ def main():
              "method_ac/method_a sample up to two levels for SFT and create every "
              "level for RL/eval; other methods include the first N hints.")
     p.add_argument("--json", action="store_true", help="Force JSON output for all splits (instead of parquet for RL)")
+    p.add_argument("--all-hint-levels", action="store_true",
+        help="method_ac/method_a: every hint level on every split, written as "
+             "{split}__{method}__all_levels (teacher prompts for scripts/build_abstain_sft.py)")
     p.add_argument("--compose-k", type=int, default=None,
         help="Composed methods (baseline_composed): problems per datapoint. Selects the "
              "{split}__{method}__k{K} artifacts.")
@@ -686,6 +706,9 @@ def main():
     p.add_argument("--solver-gpu-memory-utilization", type=float, default=0.9, help="Only used with --run-solver.")
     p.add_argument("--solver-async", action="store_true", help="Use async generation for the solver. Only used with --run-solver.")
     p.add_argument("--solver-seed", type=int, default=42, help="Only used with --run-solver.")
+    p.add_argument("--compose-k", type=int, default=None,
+                   help="Composed predictors (method_a_composed / method_c_composed): problems per datapoint "
+                        "of the composed solver (e.g. --solver-method method_ac_composed).")
     p.set_defaults(func=cmd_create_verification_data)
 
     # create_ood_prompts
@@ -716,7 +739,7 @@ def main():
     p.add_argument("--top-p", type=float, default=0.9, help="Top-p")
     p.add_argument("--num-samples", type=int, default=1, help="Number of samples per prompt (best selected by --sample-strategy)")
     p.add_argument("--sample-strategy", default=None,
-        choices=["shortest_cot", "most_hints", "random_correct", "random"],
+        choices=["shortest_cot", "most_hints", "random_correct", "random", "all"],
         help="Selection strategy when --num-samples > 1 (default: most_hints for "
              "multi-turn, shortest_cot otherwise). 'random_correct' picks uniformly "
              "among correct samples and DROPS problems with no correct sample; the "
@@ -724,7 +747,9 @@ def main():
              "the achieved distribution (most_hints inflates hint counts). 'random' "
              "picks uniformly among ALL samples regardless of correctness and never "
              "drops a problem -- use when the representative sample's own "
-             "correctness is the signal you want preserved (e.g. method_c).")
+             "correctness is the signal you want preserved (e.g. method_c). 'all' "
+             "keeps every sample in one record per prompt, with its pass rate "
+             "(input to scripts/build_abstain_sft.py).")
     p.add_argument("--tensor-parallel-size", type=int, default=1, help="Tensor parallel size")
     p.add_argument("--data-parallel-size", type=int, default=1,
         help="Independent model replicas; prompts are sharded across them. The cluster "
@@ -803,6 +828,8 @@ def main():
         help="Composed methods (baseline_composed): problems per datapoint. Selects the "
              "{split}__{method}__k{K} artifacts.")
     p.add_argument("--models-name", help="Models directory name under models/ (default: data-name)")
+    p.add_argument("--checkpoint-every", type=int, default=100,
+                   help="Raw-generation checkpoint size (default: 100; 0 disables)")
     p.set_defaults(func=cmd_generate)
 
     # generate_tree
@@ -860,12 +887,35 @@ def main():
     p.add_argument("--async", dest="use_async", action="store_true", help="Use async generation (optimal throughput)")
     p.add_argument("--seed", type=int, default=42, help="Random seed for generation (default: 42)")
     p.add_argument("--no-hints", action="store_true", help="Counterfactual eval: block hint requests during decoding so the model must answer alone")
+    p.add_argument("--no-abstain", action="store_true",
+                   help="Counterfactual eval: block <abstain> during decoding so the model must answer "
+                        "(results get a _noabstain suffix)")
     p.add_argument("--data-name", help="Data directory name under data/ (default: task name)")
     p.add_argument("--compose-k", type=int, default=None,
         help="Composed methods (baseline_composed): problems per datapoint. Selects the "
              "{split}__{method}__k{K} artifacts.")
     p.add_argument("--models-name", help="Models directory name under models/ (default: data-name)")
+    p.add_argument("--checkpoint-every", type=int, default=100,
+                   help="Raw-generation checkpoint size (default: 100; 0 disables)")
     p.set_defaults(func=cmd_evaluate)
+
+    p = subparsers.add_parser(
+        "evaluate_runtime",
+        help="Compare correct LeetCode answers with gold on runtime tests",
+    )
+    p.add_argument("--results", required=True, help="Results JSON from evaluate")
+    p.add_argument(
+        "--data-name",
+        default="leetcode_o2",
+        help="Dataset holding runtime_tests.json (default: leetcode_o2)",
+    )
+    p.add_argument(
+        "--output", help="Output path (default: {results_stem}_runtime.json)"
+    )
+    p.add_argument(
+        "--workers", type=int, default=8, help="Concurrent answers (default: 8)"
+    )
+    p.set_defaults(func=cmd_evaluate_runtime)
 
     # combine_verifier_eval
     p = subparsers.add_parser(
@@ -1006,6 +1056,10 @@ def main():
     p.add_argument("--success-update-backbone", action=argparse.BooleanOptionalAction, default=None,
                    help="Let BCE update the backbone as well as the success head (method_f requires false). "
                         "--no-success-update-backbone trains only the head from BCE; RL is unchanged.")
+    p.add_argument("--rl-method", default=None,
+                   help="Registered RL method (verl/recipe/methods/) to train with instead of the method "
+                        "config's rl_method. It sets batch sizes, lr, steps, lengths and reward; change "
+                        "them with --override +method.params.<name>=<value>.")
     p.add_argument("--save-freq", type=int, default=None, help="Checkpoint save frequency (default: 25, or off when --save-best is set)")
     p.add_argument("--test-freq", type=int, default=None,
                    help="Validation/logging frequency (method_f: 20; otherwise same as save-freq)")

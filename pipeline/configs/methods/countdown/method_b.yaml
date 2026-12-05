@@ -15,3 +15,5 @@ nested_request: true
 reward_kwargs:
   hint_penalty: 0.1
   format_score: 0.1
+# RL loop: verl/recipe/methods/method_b.py
+rl_method: method_b

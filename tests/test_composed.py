@@ -390,7 +390,8 @@ class ComposedGradingTests(unittest.TestCase):
                              output_path=root / "output", wandb=False)
                 command = launch.call_args.args[0]
                 self.assertIn(f"custom_reward_function.path={REPO}/verl/recipe/shared/composed_reward.py", command)
-                self.assertIn("custom_reward_function.name=compute_score", command)
+                self.assertIn("+method.name=method_ac", command)
+                self.assertIn("+method.params.reward_function=compute_score", command)
                 self.assertIn("+custom_reward_function.reward_kwargs.base_reward_name=compute_score", command)
                 self.assertIn("+custom_reward_function.reward_kwargs.compose_aggregate=min", command)
                 self.assertTrue(any("rl_train__method_ac_composed__k2.parquet" in arg for arg in command))

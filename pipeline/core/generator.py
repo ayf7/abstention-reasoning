@@ -281,8 +281,12 @@ DEFAULT_STOP_STRINGS = ["</answer>"]
 _PLAIN_TAG_PATTERN = r"(</think>|<think>|<answer>|</answer>)"
 
 
-def _answer_scaffold(text: str) -> str | None:
+def _answer_scaffold(text: str, decide_after_think: bool = False) -> str | None:
     """Text to append so a truncated generation can open a valid <answer>.
+
+    With decide_after_think (the model may write <abstain> instead of <answer>),
+    the scaffold only closes </think>, with the newline the model writes after it
+    (HintLoop's AFTER_THINK), and the model chooses.
 
     This is HintLoop.answer_scaffold from verl with the hint grammar removed --
     the two must agree on what a rescuable truncation looks like, because RL
@@ -291,16 +295,16 @@ def _answer_scaffold(text: str) -> str | None:
     which case it stays truncated and is filtered out exactly as before.
     """
     tags = re.findall(_PLAIN_TAG_PATTERN, text)
-    i, n = 0, len(tags)
+    # Without an assistant prefix (abstain before thinking) the model opens <think> itself.
+    i, n = (1 if tags[:1] == ["<think>"] else 0), len(tags)
     if i == n:
-        # Still inside the think block the prefix opened -- where nearly every
-        # truncation lands.
-        return "\n</think>\n\n<answer>"
+        # Still inside the think block -- where nearly every truncation lands.
+        return "\n</think>\n" if decide_after_think else "\n</think>\n\n<answer>"
     if tags[i] != "</think>":
         return None
     i += 1
     if i == n:
-        return "\n<answer>"  # think closed, answer not opened yet
+        return "\n" if decide_after_think else "\n<answer>"  # think closed, answer not opened yet
     if tags[i] == "<answer>":
         # Mid-answer: let it finish; the caller appends </answer>.
         return "" if i + 1 == n else None
@@ -325,6 +329,8 @@ class GenerationConfig:
     gpu_memory_utilization: float = 0.9
     verbose: bool = False
     seed: int | None = 42  # Set seed for reproducibility
+    request_offset: int = 0  # Original request positions when decoding checkpoint chunks
+    force_text_based_hints: bool = False  # Preserve the full call's forcing mode across chunks
     hint_transition: bool = True  # Splice a canned phrase before forced hint requests
     nested_request: bool = False  # Keep <request></request> inside the <think> block
     ban_hint_requests: bool = False  # Counterfactual eval: make asking for a hint
@@ -336,6 +342,11 @@ class GenerationConfig:
     subpart_requests: int = 0  # Composed hint methods: K. Requests name a subpart,
                                # <request>i</request>, and answers end at </answer_K>.
                                # Async only.
+    ban_abstain: bool = False  # Counterfactual eval: make <abstain> impossible, so the
+                               # model has to answer (its forced-commit pass rate)
+    abstain_after_think: bool = False  # The model may write <abstain> instead of <answer>
+                                       # after </think>, so forcing must not open <answer>
+                                       # there: a truncation gets </think> and then chooses.
 
 
 class _SamplingParams:
@@ -356,10 +367,15 @@ class _SamplingParams:
         the time. What guarantees no hint is *served* is _request_tag_for,
         which makes the injection trigger unmatchable; this ban is the cheaper
         first layer that keeps the attempt rate near zero.
+
+        ban_abstain bans "<ab", which bans the token "ab" after a standalone "<": "<abstain>"
+        tokenises as "<", "ab", "st", "ain", ">", and nothing else the models write needs that pair.
         """
         from vllm import SamplingParams
-        if kwargs.pop("ban_requests", False) or self.config.ban_hint_requests:
-            kwargs["bad_words"] = ["request"]
+        bad_words = (["request"] if kwargs.pop("ban_requests", False) or self.config.ban_hint_requests else [])
+        bad_words += ["<ab"] if self.config.ban_abstain else []
+        if bad_words:
+            kwargs["bad_words"] = bad_words
         return SamplingParams(**kwargs)
 
 
@@ -427,7 +443,7 @@ class Generator(_SamplingParams):
                 top_p=self.config.top_p,
                 max_tokens=self.config.max_new_tokens,
                 n=self.config.num_samples,
-                seed=(base_seed + idx) if base_seed is not None else None,
+                seed=(base_seed + self.config.request_offset + idx) if base_seed is not None else None,
                 stop=stop,
                 include_stop_str_in_output=True,
             )
@@ -662,7 +678,7 @@ class Generator(_SamplingParams):
                     n=1,
                     stop=[request_tag, answer_tag],
                     include_stop_str_in_output=True,
-                    seed=(base_seed + idx) if base_seed is not None else None,
+                    seed=(base_seed + self.config.request_offset + idx) if base_seed is not None else None,
                 ))
 
             # Batch generate
@@ -1242,7 +1258,7 @@ class AsyncGenerator(_SamplingParams):
                 top_p=self.config.top_p,
                 max_tokens=self.config.max_new_tokens,
                 n=num_samples,
-                seed=(base_seed + idx) if base_seed is not None else None,
+                seed=(base_seed + self.config.request_offset + idx) if base_seed is not None else None,
                 stop=stop,
                 include_stop_str_in_output=True,
             )
@@ -1315,11 +1331,17 @@ class AsyncGenerator(_SamplingParams):
         import uuid
 
         targets = []
+        decide_after_think = self.config.abstain_after_think and not self.config.ban_abstain
         for pi, samples in enumerate(results):
             for si, sample in enumerate(samples):
-                if sample.get("finish_reason") != "length":
+                # With <abstain> banned, a model trained to abstain often writes a lookalike
+                # (<ABSTAIN>, <stuck>) and stops; force an answer there too, or the
+                # counterfactual counts its abstentions as wrong answers.
+                escaped = (self.config.ban_abstain and sample.get("finish_reason") == "stop"
+                           and "<answer>" not in sample["text"])
+                if sample.get("finish_reason") != "length" and not escaped:
                     continue
-                scaffold = _answer_scaffold(sample["text"])
+                scaffold = _answer_scaffold(sample["text"], decide_after_think)
                 if scaffold is None:
                     continue
                 targets.append((pi, si, scaffold))
@@ -1333,7 +1355,7 @@ class AsyncGenerator(_SamplingParams):
             max_tokens=self.config.answer_budget,
             n=1,
             seed=self.config.seed,
-            stop=["</answer>"],
+            stop=["</answer>", "<abstain>"] if decide_after_think else ["</answer>"],
             include_stop_str_in_output=True,
         )
 
@@ -1354,7 +1376,7 @@ class AsyncGenerator(_SamplingParams):
             # the structure check rejects -- the exact failure forcing prevents.
             # If the tag had to be appended, the answer budget ran out too:
             # the answer is cut, not merely forced (see classify_truncation).
-            sample["answer_truncated"] = not text.rstrip().endswith("</answer>")
+            sample["answer_truncated"] = not text.rstrip().endswith(("</answer>", "<abstain>"))
             if sample["answer_truncated"]:
                 text += "</answer>"
             sample["text"] = text
@@ -1428,7 +1450,7 @@ class AsyncGenerator(_SamplingParams):
         pools = [_HintPool(h, k, force_order[i] if force_order else None)
                  for i, h in enumerate(hints_list)]
 
-        if any_forcing or self.config.exact_hints:
+        if any_forcing or self.config.exact_hints or self.config.force_text_based_hints:
             return await self._generate_with_hints_async_text_based(
                 prompts, pools, force_hints_per,
                 request_tag, answer_tag, force_hint_token_range,
@@ -1498,7 +1520,7 @@ class AsyncGenerator(_SamplingParams):
                     n=1,
                     stop=[request_tag, answer_tag],
                     include_stop_str_in_output=True,
-                    seed=(base_seed + idx) if base_seed is not None else None,
+                    seed=(base_seed + self.config.request_offset + idx) if base_seed is not None else None,
                 )
 
                 # Flatten accumulated tokens
@@ -1620,7 +1642,7 @@ class AsyncGenerator(_SamplingParams):
             finish_reason = "length"
 
             prompt_force = force_hints_per[idx]
-            force_rng = _random.Random(42 + idx)
+            force_rng = _random.Random(42 + self.config.request_offset + idx)
             subpart_mode = bool(self.config.subpart_requests)
             force_extra = force_rng.randint(1, 3)
             lead_in_end = None

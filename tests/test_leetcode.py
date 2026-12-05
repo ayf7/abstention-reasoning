@@ -244,8 +244,8 @@ class LeetCodeIntegrationTests(unittest.TestCase):
                 )
             command = launch.call_args.args[0]
             self.assertIn("reward_model.reward_manager=batch", command)
-            self.assertIn("custom_reward_function.name=compute_score_hint", command)
-            self.assertIn("+actor_rollout_ref.rollout.nested_request=True", command)
+            self.assertIn("+method.params.reward_function=compute_score_hint", command)
+            self.assertIn("+method.params.nested_request=True", command)
             self.assertEqual(launch.call_args.kwargs["env"]["VERIFIER_SOCKET"], "/test/verifier.sock")
             self.assertEqual(events, ["start", "stop"])
 

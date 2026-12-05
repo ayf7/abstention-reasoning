@@ -1,0 +1,11 @@
+Imagine that you are given this problem with {num_subparts} independent subparts to solve.
+
+{subproblems}
+
+For each subpart, use basic arithmetic operations (+, -, *, /), and use each given number exactly once.
+
+To help you solve this problem, an expert may have provided complete solutions to some subparts below. Assume that any provided solutions are correct and use them to solve those subparts.
+
+{hint_sequence}
+
+You need to predict whether you will be able to solve every subpart correctly given these solutions. IMMEDIATELY output <answer>1</answer> if you can, or <answer>0</answer> if you cannot. Output nothing else.

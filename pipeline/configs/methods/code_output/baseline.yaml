@@ -2,3 +2,5 @@ template_variant: baseline
 reward_function: compute_score
 reward_kwargs:
   format_score: 0.1
+# RL loop: verl/recipe/methods/baseline.py
+rl_method: baseline

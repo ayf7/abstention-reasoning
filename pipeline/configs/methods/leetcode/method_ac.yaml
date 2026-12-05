@@ -1,3 +1,16 @@
 template_variant: method_ac
 reward_function: compute_score
 reward_kwargs: {}
+# RL loop: verl/recipe/methods/method_ac.py
+rl_method: method_ac
+# leetcode_o3's method_ac RL run (t4096_s8_1level_150step_force).
+rl_params:
+  total_steps: 150
+  train_batch_size: 32
+  val_batch_size: 750
+  n_samples: 16
+  max_prompt_length: 2560
+  max_response_length: 4640
+  think_budget: 4096
+  answer_budget: 512
+  forced_penalty: 0.1

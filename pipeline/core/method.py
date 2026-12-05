@@ -74,6 +74,11 @@ def resolve_models_name(data_name: str, models_name: str | None = None) -> str:
     return models_name or data_name
 
 
+# Method config keys that are also RL method parameters (config key -> parameter).
+_RL_SETTING_KEYS = {"reward_function": "reward_function", "multi_turn": "allow_hint", "max_turns": "max_turns",
+                    "max_hints": "max_hints", "nested_request": "nested_request"}
+
+
 @dataclass
 class Method:
     """
@@ -85,6 +90,13 @@ class Method:
     - reward_kwargs: Additional arguments for reward function
     - multi_turn: Enable multi-turn hint generation in RL (default: False)
     - mask_response_tokens: Mask <response>...</response> tokens during SFT (default: False)
+    - rl_method: Registered RL method (verl/recipe/methods/<name>.py) whose loop train_rl
+      runs. Its function's keyword defaults are the RL settings; train_rl overrides them,
+      lowest to highest, with this config's own fields (reward_function, multi_turn,
+      max_turns, max_hints, nested_request and reward_kwargs the function takes), then
+      rl_params (e.g. lengths sized for code rather than math), then explicit CLI flags.
+      Methods without one (method_e/f, hint) run verl's built-in PPO loop.
+    - abstain: Where the model may write <abstain>: before_think, mid_think or after_think.
 
     Methods also provide auto-derived artifact paths based on task and method name.
     """
@@ -111,6 +123,26 @@ class Method:
     success_only: bool = False
     composed: bool = False  # K independent problems per datapoint (pipeline/core/composed.py)
     compose_k: int | None = None  # Set per command via --compose-k; part of artifact names
+    rl_method: str | None = None
+    rl_params: dict[str, Any] = field(default_factory=dict)
+    abstain: str | None = None  # Where the method may write <abstain>: "before_think",
+                                # "mid_think" or "after_think". None: it never abstains.
+    # RL settings the config file sets itself, by RL method parameter name; a registered
+    # method's own default stands for the rest.
+    rl_settings: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def fixed_hint_levels(self) -> bool:
+        """Prompts carry a fixed hint level (source_index/hint_level rows) instead of
+        asking for hints: method_a/ac/e/f, and every self-abstention method."""
+        base = self.name.removesuffix("_composed")
+        return base in {"method_ac", "method_a", "method_e", "method_f"} or self.abstain is not None
+
+    @property
+    def predictor(self) -> bool:
+        """method_a/method_c (and their composed forms): the model answers one
+        <answer>0|1</answer> about a solver's success, scored against that label."""
+        return self.name.removesuffix("_composed") in {"method_a", "method_c"}
 
     def set_compose_k(self, compose_k: int | None) -> None:
         """Apply --compose-k. Composed methods require it; others reject it."""
@@ -182,6 +214,10 @@ class Method:
         # templates, the __suffix on every prompt and dataset file, and the
         # model group directory, so a `name:` key free to disagree with the
         # file it sits in would be a second source of truth for all three.
+        if data.get("abstain") not in (None, "before_think", "mid_think", "after_think"):
+            raise ValueError(f"{config_path}: abstain must be before_think, mid_think or after_think")
+        if data.get("rl_params") and not data.get("rl_method"):
+            raise ValueError(f"{config_path}: rl_params needs rl_method")
         return cls(
             name=config_path.stem,
             template_variant=data["template_variant"],
@@ -199,6 +235,10 @@ class Method:
             success_only=data.get("success_only", False),
             composed=data.get("composed", False),
             compose_k=data.get("compose_k"),
+            rl_method=data.get("rl_method"),
+            rl_params=data.get("rl_params") or {},
+            abstain=data.get("abstain"),
+            rl_settings={_RL_SETTING_KEYS[k]: data[k] for k in _RL_SETTING_KEYS if k in data},
         )
 
     @staticmethod

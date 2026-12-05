@@ -1,0 +1,363 @@
+"""Self-abstention methods (method_a_self, method_b_abs, method_c_self, abstain_grpo) and
+their composed forms: reward wrapping, registry launches, prompts, SFT masking, generation."""
+
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from pipeline.commands.data import create_prompts
+from pipeline.core.io import load_json, load_parquet_records, save_json
+from pipeline.core.method import Method
+from pipeline.core.rl_methods import rl_method_params, rows_per_group
+
+REPO = Path(__file__).resolve().parents[1]
+COUNTDOWN_REWARD = str(REPO / "verl/recipe/countdown/reward_function.py")
+COMPOSED_REWARD = str(REPO / "verl/recipe/shared/composed_reward.py")
+SELF_METHODS = ("method_a_self", "method_b_abs", "method_c_self", "abstain_grpo")
+
+
+def load_module(path, name):
+    spec = importlib.util.spec_from_file_location(name, REPO / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def countdown_problems(n, hints=3):
+    return [{"index": i, "numbers": [i, 1], "target": i + 1, "answer": f"{i} + 1", "variant": "2_operands",
+             "hint_exprs": [f"{i} + 1"] * hints} for i in range(n)]
+
+
+class LaunchCaptured(Exception):
+    pass
+
+
+class AbstainRewardTests(unittest.TestCase):
+    def setUp(self):
+        self.reward = load_module("verl/recipe/shared/abstain_reward.py", "abstain_reward_test")
+        self.gt = {"numbers": [3, 1], "target": 4}
+
+    def score(self, text, allowed="after_think", **kwargs):
+        return self.reward.compute_score_abstain(
+            "countdown", text, self.gt, {}, abstain_base_path=COUNTDOWN_REWARD,
+            abstain_position_allowed=allowed, **kwargs)
+
+    def test_allowed_abstain_scores_abstain_score_and_misplaced_scores_zero(self):
+        ok = self.score("think</think>\n<abstain>")
+        self.assertEqual((ok["score"], ok["abstained"], ok["misplaced_abstain"]), (0.5, 1.0, 0.0))
+        bad = self.score("think<abstain>")  # mid-think where only after_think is allowed
+        self.assertEqual((bad["score"], bad["abstained"], bad["misplaced_abstain"]), (0.0, 0.0, 1.0))
+        self.assertEqual(self.score("<abstain>", allowed="before_think")["score"], 0.5)
+
+    def test_answers_score_like_the_base_with_the_same_keys(self):
+        result = self.score("think</think>\n<answer>3 + 1</answer>")
+        self.assertEqual((result["score"], result["abstained"]), (1.0, 0.0))
+        self.assertEqual(set(result), set(self.score("x</think>\n<abstain>")))
+
+    def test_passthrough_scores_with_the_base_scorer_of_that_name(self):
+        base = load_module("verl/recipe/countdown/reward_function.py", "countdown_reward_test")
+        text = "think</think>\n<answer>3 + 1</answer>"
+        got = self.reward.compute_score("countdown", text, self.gt, {}, abstain_base_path=COUNTDOWN_REWARD,
+                                        abstain_position_allowed="after_think")
+        want = base.compute_score("countdown", text, self.gt, {})
+        self.assertEqual(got if isinstance(got, dict) else {"score": got},
+                         want if isinstance(want, dict) else {"score": float(want)})
+
+    def test_composed_chain_scores_every_subpart_then_abstention(self):
+        gt = {"num_subparts": 2, "subproblems": [{"numbers": [3, 1], "target": 4}, {"numbers": [5, 2], "target": 3}]}
+        kwargs = {"abstain_base_path": COMPOSED_REWARD, "base_reward_path": COUNTDOWN_REWARD,
+                  "compose_aggregate": "min", "abstain_position_allowed": "after_think"}
+        both = self.reward.compute_score_abstain(
+            "countdown", "r</think>\n<answer_1>3 + 1</answer_1>\n<answer_2>5 - 2</answer_2>", gt, {}, **kwargs)
+        self.assertEqual((both["score"], both["n_subparts_correct"], both["abstained"]), (1.0, 2, 0.0))
+        abstained = self.reward.compute_score_abstain("countdown", "r</think>\n<abstain>", gt, {}, **kwargs)
+        self.assertEqual((abstained["score"], abstained["abstained"]), (0.5, 1.0))
+        self.assertEqual(set(both), set(abstained))
+
+
+class LeetCodeAbstainRewardTests(unittest.TestCase):
+    def test_batch_abstain_reward(self):
+        reward = load_module("verl/recipe/leetcode/reward_function.py", "leetcode_reward_test")
+        texts = ["code</think>\n<abstain>", "<abstain>"]
+        scores = reward.compute_score_abstain(["leetcode"] * 2, texts, [{"correct": 1}, {"correct": 1}],
+                                              abstain_position_allowed="after_think")
+        self.assertEqual([s["score"] for s in scores], [0.5, 0.0])
+        self.assertEqual([s["misplaced_abstain"] for s in scores], [0.0, 1.0])
+
+
+class RlMethodsTests(unittest.TestCase):
+    def test_params_read_without_importing_the_registry(self):
+        params = rl_method_params("abstain_grpo")
+        self.assertEqual(params["reward_function"], "compute_score_abstain")
+        self.assertIn("abstain_position_allowed", params)
+        with self.assertRaises(ValueError):
+            rl_method_params("no_such_method")
+
+    def test_advantage_normalization_follows_the_ppo_config_key(self):
+        from omegaconf import OmegaConf
+        from recipe.methods.utils import registry
+
+        def norm_adv(dotlist):
+            config = OmegaConf.from_dotlist(["method.name=method_b", *dotlist])
+            return registry.apply(config)[1]["norm_adv_by_std"]
+
+        self.assertIs(norm_adv(["algorithm.norm_adv_by_std_in_grpo=False"]), False)
+        self.assertIs(norm_adv([]), True)
+        self.assertIs(norm_adv(["algorithm.norm_adv_by_std_in_grpo=False",
+                                "method.params.norm_adv_by_std=True"]), True)
+
+    def test_rows_per_group(self):
+        import pandas as pd
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "x.parquet"
+            pd.DataFrame({"source_index": [0, 0, 0, 1, 1, 1]}).to_parquet(path)
+            self.assertEqual(rows_per_group([path]), 3)
+            pd.DataFrame({"source_index": [0, 1, 0, 1]}).to_parquet(path)
+            self.assertIsNone(rows_per_group([path]))  # not consecutive
+            pd.DataFrame({"source_index": [0, 0, 1]}).to_parquet(path)
+            self.assertIsNone(rows_per_group([path]))  # uneven
+
+    def test_grouped_sampler_keeps_groups_whole(self):
+        import torch
+        from verl.trainer.main_ppo import GroupedRandomSampler
+        order = list(GroupedRandomSampler(12, 3, torch.Generator().manual_seed(0)))
+        self.assertEqual(sorted(order), list(range(12)))
+        for start in range(0, 12, 3):
+            group = order[start:start + 3]
+            self.assertEqual(group, list(range(group[0], group[0] + 3)))
+            self.assertEqual(group[0] % 3, 0)
+
+
+class SelfAbstentionDataTests(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(temp_dir.name)
+        root_patch = patch("pipeline.core.method.DATA_ROOT", self.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+        for split in ("rl_train", "rl_val", "eval"):
+            save_json(self.root / "countdown" / "problems" / f"{split}.json", countdown_problems(4))
+
+    def test_every_self_method_config_loads_with_its_templates(self):
+        for task in ("math", "countdown", "sql", "leetcode"):
+            for name in SELF_METHODS:
+                method = Method.load(name, task)
+                self.assertIsNotNone(method.abstain)
+                self.assertTrue(method.fixed_hint_levels)
+                for split in ("rl", "eval"):
+                    self.assertTrue(method.load_template(task, split))
+        for task in ("math", "countdown"):
+            for name in SELF_METHODS + ("method_a", "method_c", "method_e", "method_f"):
+                method = Method.load(f"{name}_composed", task)
+                self.assertTrue(method.composed)
+
+    def test_self_methods_write_whole_chains(self):
+        output = create_prompts("countdown", method_name="method_c_self", split_name="rl_train", num_hints=2)
+        rows = load_parquet_records(output)
+        self.assertEqual([(r["source_index"], r["hint_level"]) for r in rows[:3]], [(0, 0), (0, 1), (0, 2)])
+        self.assertEqual(len(rows), 4 * 3)
+
+    def test_before_think_prompts_have_no_assistant_prefix(self):
+        rows = load_json(create_prompts("countdown", method_name="method_a_self", split_name="eval", num_hints=2))
+        self.assertTrue(all(r["prompt"][-1]["role"] != "assistant" or r["prompt"][-1]["content"] == ""
+                            for r in rows))
+        rows = load_json(create_prompts("countdown", method_name="method_c_self", split_name="eval", num_hints=2))
+        self.assertTrue(rows[0]["prompt"][-1]["content"].startswith("<think>"))
+
+    def test_composed_self_chains_add_one_subpart_solution_per_level(self):
+        rows = load_json(create_prompts("countdown", method_name="method_c_self_composed", split_name="eval",
+                                        compose_k=2))
+        self.assertEqual([r["hinted_subparts"] for r in rows[:3]], [[], [1], [1, 2]])
+        content = rows[0]["prompt"][1]["content"]
+        self.assertIn("<abstain>", content)
+        self.assertIn("<answer_2>", content)
+
+    def test_composed_method_e_covers_every_subset(self):
+        rows = load_json(create_prompts("countdown", method_name="method_e_composed", split_name="eval",
+                                        compose_k=2))
+        self.assertEqual(sorted(map(tuple, (r["hinted_subparts"] for r in rows[:4]))), [(), (1,), (1, 2), (2,)])
+
+    def test_all_hint_levels_names_its_own_file(self):
+        output = create_prompts("countdown", method_name="method_ac", split_name="eval", num_hints=2,
+                                all_hint_levels=True)
+        self.assertEqual(output.name, "eval__method_ac__all_levels.json")
+
+
+class SelfAbstentionLaunchTests(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(temp_dir.name)
+        root_patch = patch("pipeline.core.method.DATA_ROOT", self.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+        for split in ("rl_train", "rl_val"):
+            save_json(self.root / "countdown" / "problems" / f"{split}.json", countdown_problems(8))
+
+    def launch(self, name, compose_k=None, **kwargs):
+        from pipeline.commands.training import train_rl
+        for split in ("rl_train", "rl_val"):
+            create_prompts("countdown", method_name=name, split_name=split, compose_k=compose_k,
+                           num_hints=None if compose_k else 2)
+        with patch("subprocess.run", side_effect=LaunchCaptured) as run, self.assertRaises(LaunchCaptured):
+            train_rl("countdown", method_name=name, compose_k=compose_k, run_id="t",
+                     base_model=str(self.root / "base"), output_path=self.root / "out" / name, wandb=False,
+                     **kwargs)
+        return run.call_args.args[0], run.call_args.kwargs["env"]
+
+    def test_registry_launch(self):
+        cmd, env = self.launch("method_c_self")
+        self.assertEqual(cmd[1:3], ["-m", "recipe.methods.utils.main"])
+        self.assertIn("+method.name=method_c_self_v3", cmd)
+        self.assertIn("+method.params.group_size=3", cmd)
+        batch = next(int(a.split("=")[1]) for a in cmd if a.startswith("+method.params.train_batch_size="))
+        self.assertEqual(batch % 3, 0)
+        self.assertIn("+actor_rollout_ref.rollout.abstain=after_think", cmd)
+        self.assertIn(f"custom_reward_function.path={REPO}/verl/recipe/shared/abstain_reward.py", cmd)
+        self.assertIn(f"+custom_reward_function.reward_kwargs.abstain_base_path={COUNTDOWN_REWARD}", cmd)
+        self.assertFalse(any(a.startswith("custom_reward_function.name=") for a in cmd))  # the registry sets it
+        self.assertTrue(env["PYTHONPATH"].startswith(f"{REPO}/verl{':'}{REPO}"))
+
+    def test_rl_method_flag_overrides_the_config(self):
+        cmd, _ = self.launch("method_c_self", rl_method_name="method_c_self")
+        self.assertIn("+method.name=method_c_self", cmd)
+
+    def test_cli_flags_become_method_params(self):
+        cmd, _ = self.launch("method_c_self", learning_rate=3e-6)
+        self.assertIn("+method.params.lr=3e-06", cmd)
+
+    def test_core_methods_run_on_the_registry(self):
+        for name, k in [("baseline", None), ("method_c", None), ("baseline_composed", 2)]:
+            cmd, _ = self.launch(name, compose_k=k)
+            self.assertEqual(cmd[1:3], ["-m", "recipe.methods.utils.main"], name)
+            self.assertIn(f"+method.name={name.removesuffix('_composed')}", cmd)
+            self.assertFalse(any(a.startswith("custom_reward_function.name=") for a in cmd), name)
+        self.assertIn("+actor_rollout_ref.rollout.composed_k=2", cmd)
+
+    def test_method_b_hint_settings_become_method_params(self):
+        cmd, _ = self.launch("method_b")
+        for param in ("reward_function=compute_score_hint", "allow_hint=True", "max_turns=6",
+                      "nested_request=True", "hint_penalty=0.1"):
+            self.assertIn(f"+method.params.{param}", cmd)
+        self.assertFalse(any(a.startswith(("allow_hint=", "+custom_reward_function.reward_kwargs.hint_penalty"))
+                             for a in cmd))
+
+    def test_composed_method_b_requests_subparts(self):
+        cmd, _ = self.launch("method_b_composed", compose_k=2)
+        self.assertEqual(cmd[1:3], ["-m", "recipe.methods.utils.main"])
+        self.assertIn("+method.params.max_hints=2", cmd)
+        self.assertIn("+method.params.reward_function=compute_score", cmd)
+        self.assertIn("+actor_rollout_ref.rollout.subpart_requests=2", cmd)
+        self.assertIn(f"custom_reward_function.path={COMPOSED_REWARD}", cmd)
+        self.assertIn("+custom_reward_function.reward_kwargs.base_reward_name=compute_score_hint", cmd)
+
+    def test_hint_methods_stay_on_the_ppo_trainer(self):
+        cmd, _ = self.launch("hint")
+        self.assertEqual(cmd[1:3], ["-m", "verl.trainer.main_ppo"])
+
+    def test_composed_registry_launch_chains_rewards(self):
+        cmd, _ = self.launch("abstain_grpo_composed", compose_k=2)
+        self.assertIn("+method.name=abstain_grpo", cmd)
+        self.assertIn("+actor_rollout_ref.rollout.composed_k=2", cmd)
+        self.assertIn(f"+custom_reward_function.reward_kwargs.abstain_base_path={COMPOSED_REWARD}", cmd)
+        self.assertIn(f"+custom_reward_function.reward_kwargs.base_reward_path={COUNTDOWN_REWARD}", cmd)
+        self.assertFalse(any("base_reward_name" in a for a in cmd))
+
+    def test_composed_method_e_stays_on_the_ppo_trainer(self):
+        cmd, _ = self.launch("method_e_composed", compose_k=2)
+        self.assertEqual(cmd[1:3], ["-m", "verl.trainer.main_ppo"])
+        self.assertIn("+actor_rollout_ref.rollout.composed_k=2", cmd)
+        self.assertIn(f"custom_reward_function.path={COMPOSED_REWARD}", cmd)
+
+
+class LeetCodeLaunchTests(unittest.TestCase):
+    """LeetCode scores in batches inside its verifier runtime, on both trainer paths."""
+
+    def launch(self, name):
+        from contextlib import contextmanager
+
+        from pipeline.commands.training import train_rl
+        from pipeline.tasks.leetcode.task import LeetCodeTask
+
+        @contextmanager
+        def runtime(task, env):
+            env["VERIFIER_SOCKET"] = "/test/verifier.sock"
+            yield
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            prompts = root / "prompts.parquet"
+            import pandas as pd
+            pd.DataFrame({"source_index": [0, 0, 0, 0, 1, 1, 1, 1]}).to_parquet(prompts)
+            with patch.object(LeetCodeTask, "rl_runtime", runtime), \
+                 patch("subprocess.run", side_effect=LaunchCaptured) as run, self.assertRaises(LaunchCaptured):
+                train_rl("leetcode", method_name=name, run_id="t", base_model=str(root / "base"),
+                         train_prompts_path=prompts, val_prompts_path=prompts, output_path=root / "out",
+                         n_gpus_per_node=1, wandb=False)
+        return run.call_args.args[0], run.call_args.kwargs["env"]
+
+    def test_method_e_trains_the_success_head(self):
+        cmd, env = self.launch("method_e")
+        self.assertEqual(cmd[1:3], ["-m", "verl.trainer.main_ppo"])
+        self.assertIn("reward_model.reward_manager=batch", cmd)
+        self.assertIn("actor_rollout_ref.actor.success_loss_weight=0.1", cmd)
+        self.assertEqual(env["VERIFIER_SOCKET"], "/test/verifier.sock")
+
+    def test_method_ac_takes_its_tuned_settings_from_the_config(self):
+        cmd, _ = self.launch("method_ac")
+        self.assertEqual(cmd[1:3], ["-m", "recipe.methods.utils.main"])
+        self.assertIn("reward_model.reward_manager=batch", cmd)
+        for param in ("total_steps=150", "n_samples=16", "think_budget=4096", "answer_budget=512",
+                      "forced_penalty=0.1"):
+            self.assertIn(f"+method.params.{param}", cmd)
+
+    def test_self_abstention_uses_the_leetcode_batch_scorer(self):
+        cmd, env = self.launch("method_c_self")
+        self.assertEqual(cmd[1:3], ["-m", "recipe.methods.utils.main"])
+        self.assertIn("reward_model.reward_manager=batch", cmd)
+        self.assertIn(f"custom_reward_function.path={REPO}/verl/recipe/leetcode/reward_function.py", cmd)
+        self.assertEqual(env["VERIFIER_SOCKET"], "/test/verifier.sock")
+
+
+class AbstainSftMaskTests(unittest.TestCase):
+    class CharTokenizer:
+        def encode(self, text, add_special_tokens=False):
+            return [ord(c) for c in text]
+
+    def test_only_the_abstain_tag_is_trained(self):
+        from pipeline.core.utils import tokenize_with_abstain_mask
+        tokens, mask = tokenize_with_abstain_mask("tried</think>\n<abstain>", self.CharTokenizer())
+        self.assertEqual(len(tokens), len(mask))
+        self.assertEqual(mask, [0] * len("tried</think>\n") + [1] * len("<abstain>"))
+        with self.assertRaises(ValueError):
+            tokenize_with_abstain_mask("<abstain> then more", self.CharTokenizer())
+
+
+class GeneratorAbstainTests(unittest.TestCase):
+    def test_scaffold_lets_the_model_choose_after_think(self):
+        from pipeline.core.generator import _answer_scaffold
+        self.assertEqual(_answer_scaffold("thinking"), "\n</think>\n\n<answer>")
+        self.assertEqual(_answer_scaffold("thinking", decide_after_think=True), "\n</think>\n")
+        self.assertEqual(_answer_scaffold("t</think>", decide_after_think=True), "\n")
+        # before_think methods open <think> themselves.
+        self.assertEqual(_answer_scaffold("<think>thinking"), "\n</think>\n\n<answer>")
+
+    def test_all_samples_record_keeps_every_sample(self):
+        from pipeline.commands.inference import all_samples_record
+
+        class Task:
+            def check_correctness(self, primitive, text):
+                return text == "right", {"verdict": "OK"}
+
+        prompt = {"index": 3, "prompt": [], "source_index": 1, "hint_level": 2}
+        record = all_samples_record(prompt, [{"text": "right", "finish_reason": "stop"},
+                                             {"text": "wrong", "finish_reason": "stop"}], Task(), {})
+        self.assertEqual((record["pass_rate"], record["correct"], record["hint_level"]), (0.5, True, 2))
+        self.assertEqual([s["generation"] for s in record["samples"]], ["right", "wrong"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,7 @@
+# method_a over composed datapoints: predicts, before solving, whether every subpart is solved.
+# Its data comes from a method_ac_composed solver (create_verification_data --compose-k K);
+# the predictor answers one <answer>0|1</answer>, scored against its label, not per subpart.
+template_variant: method_a_predictors_sft_composed
+composed: true
+reward_function: compute_score
+reward_kwargs: {}

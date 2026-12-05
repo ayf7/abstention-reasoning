@@ -61,6 +61,26 @@ def tokenize_with_response_mask(
     return all_tokens, response_mask
 
 
+ABSTAIN_TAG = "<abstain>"
+
+
+def tokenize_with_abstain_mask(text: str, tokenizer) -> tuple[list[int], list[int]]:
+    """Tokenize an abstain completion with everything before the final <abstain> masked.
+
+    The text before <abstain> is a failed attempt the model should not imitate;
+    only the decision to abstain is trained.
+    """
+    head, tag, tail = text.rpartition(ABSTAIN_TAG)
+    if not tag or tail.strip():
+        raise ValueError("abstained record must end with <abstain>")
+    tokens, mask = [], []
+    for segment, value in ((head, 0), (tag, 1)):
+        ids = tokenizer.encode(segment, add_special_tokens=False)
+        tokens.extend(ids)
+        mask.extend([value] * len(ids))
+    return tokens, mask
+
+
 def extract_answer(text: str) -> str | None:
     """Extract content between <answer> and </answer> tags."""
     match = re.search(r"<answer>(.*?)</answer>", text, re.DOTALL | re.IGNORECASE)

@@ -1,0 +1,13 @@
+template_variant: method_c_self_composed
+composed: true
+reward_kwargs:
+  compose_aggregate: min
+abstain: after_think
+# RL settings live in verl/recipe/methods/abstain_grpo.py.
+rl_method: abstain_grpo
+rl_params:
+  max_prompt_length: 2048
+  max_response_length: 4096
+  think_budget: 3584
+  answer_budget: 512
+  abstain_position_allowed: after_think

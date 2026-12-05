@@ -32,7 +32,7 @@ def main(config):
 
 
 # Define a function to run the PPO-like training process
-def run_ppo(config) -> None:
+def run_ppo(config, trainer_cls=RayPPOTrainer, trainer_kwargs=None) -> None:
     # Check if Ray is not initialized
     if not ray.is_initialized():
         # Initialize Ray with a local cluster configuration
@@ -61,7 +61,7 @@ def run_ppo(config) -> None:
         runner = TaskRunner.options(runtime_env={"nsight": nsight_options}).remote()
     else:
         runner = TaskRunner.remote()
-    ray.get(runner.run.remote(config))
+    ray.get(runner.run.remote(config, trainer_cls, trainer_kwargs or {}))
 
     # [Optional] get the path of the timeline trace file from the configuration, default to None
     # This file is used for performance analysis
@@ -72,7 +72,7 @@ def run_ppo(config) -> None:
 
 @ray.remote(num_cpus=1)  # please make sure main_task is not scheduled on head
 class TaskRunner:
-    def run(self, config):
+    def run(self, config, trainer_cls=RayPPOTrainer, trainer_kwargs=None):
         # Print the initial configuration. `resolve=True` will evaluate symbolic values.
         from pprint import pprint
 
@@ -101,10 +101,12 @@ class TaskRunner:
                 or config.actor_rollout_ref.rollout.name != "vllm"
                 or config.actor_rollout_ref.rollout.mode != "sync"
                 or config.get("allow_hint", False)
+                or int(config.actor_rollout_ref.rollout.get("answer_budget", 0) or 0) > 0
+                or config.actor_rollout_ref.rollout.get("abstain", None)
             ):
                 raise ValueError(
                     "Prefix success currently supports full-parameter FSDP/FSDP2 with synchronous vLLM "
-                    "rollouts, no interactive hints, and unfused LM-head/Liger kernels"
+                    "rollouts, no interactive hints, forced answers or abstention, and unfused LM-head/Liger kernels"
                 )
 
         # Download the checkpoint from HDFS to the local machine.
@@ -218,7 +220,7 @@ class TaskRunner:
         
 
         # Initialize the PPO trainer.
-        trainer = RayPPOTrainer(
+        trainer = trainer_cls(
             config=config,
             tokenizer=tokenizer,
             processor=processor,
@@ -232,6 +234,7 @@ class TaskRunner:
             collate_fn=collate_fn,
             train_sampler=train_sampler,
             device_name=config.trainer.device,
+            **(trainer_kwargs or {}),
         )
         # Initialize the workers of the trainer.
         
@@ -301,7 +304,14 @@ def create_rl_sampler(data_config, dataset):
 
     # Use a sampler to facilitate checkpoint resumption.
     # If shuffling is enabled in the data configuration, create a random sampler.
-    if data_config.shuffle:
+    group_size = int(data_config.get("group_size", 1) or 1)
+    if data_config.shuffle and group_size > 1:
+        # Rows come in consecutive groups (e.g. one problem at every hint level)
+        # that a batch must hold whole: shuffle the groups, keep each together.
+        generator = torch.Generator()
+        generator.manual_seed(data_config.get("seed", 1))
+        sampler = GroupedRandomSampler(len(dataset), group_size, generator)
+    elif data_config.shuffle:
         train_dataloader_generator = torch.Generator()
         train_dataloader_generator.manual_seed(data_config.get("seed", 1))
         sampler = RandomSampler(data_source=dataset, generator=train_dataloader_generator)
@@ -310,6 +320,25 @@ def create_rl_sampler(data_config, dataset):
         sampler = SequentialSampler(data_source=dataset)
 
     return sampler
+
+
+class GroupedRandomSampler:
+    """Indices in random order of consecutive groups of `group_size` rows, each group kept in order."""
+
+    def __init__(self, num_rows: int, group_size: int, generator):
+        import torch
+
+        if num_rows % group_size:
+            raise ValueError(f"{num_rows} rows do not split into groups of {group_size}")
+        self.num_groups, self.group_size, self.generator = num_rows // group_size, group_size, generator
+        self._torch = torch
+
+    def __iter__(self):
+        for g in self._torch.randperm(self.num_groups, generator=self.generator).tolist():
+            yield from range(g * self.group_size, (g + 1) * self.group_size)
+
+    def __len__(self):
+        return self.num_groups * self.group_size
 
 
 if __name__ == "__main__":

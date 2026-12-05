@@ -264,7 +264,7 @@ class vLLMRollout(BaseRollout):
         if custom_stop and isinstance(custom_stop, str):
             stop = custom_stop.split(",")
         else:
-            stop = ["</answer>", "</think>\n\n<abstain>"]
+            stop = ["</answer>", "<abstain>"]
 
         kwargs = dict(
                 n=1,
@@ -345,12 +345,15 @@ class vLLMRollout(BaseRollout):
         print("⏸ Waiting for debugger attach...")
         debugpy.wait_for_client()
         import debugpy; debugpy.breakpoint()"""
-        if self.allow_hint:
+        # Single-turn rollouts take the agentic path too when they need a forced
+        # answer or an abstention decision; the hint loop owns both.
+        if (self.allow_hint or int(self.config.get("answer_budget", 0) or 0) > 0
+                or self.config.get("abstain", None)):
             return self.agentic_generate_sequences(prompts, **kwargs)
         else:
             return self.regular_generate_sequences(prompts, **kwargs)
 
-    def agentic_loop(self, prompts, sampling_params, hint_list, **kwargs):
+    def agentic_loop(self, prompts, sampling_params, hint_list, is_validate=False, **kwargs):
         """Multi-turn hint rollout.
 
         The turn rules live in HintLoop; this only builds the sampling params
@@ -370,7 +373,8 @@ class vLLMRollout(BaseRollout):
         # that stopped early. response_length remains the width of the response
         # tensor and must additionally cover injected hint text.
         think_budget = self.config.get("think_budget", None)
-        max_hints = self.config.get("max_hints", 6)
+        max_hints = self.config.get("max_hints", 6) if self.allow_hint else 0
+        abstain = self.config.get("abstain", None)
         config = HintLoopConfig(
             max_hints=max_hints,
             max_turns=self.config.get("max_turns", max_hints + 1),
@@ -379,6 +383,9 @@ class vLLMRollout(BaseRollout):
             answer_budget=int(self.config.get("answer_budget", 0) or 0),
             nested_request=self.nested_request,
             subpart_requests=int(self.config.get("subpart_requests", 0) or 0),
+            composed_k=int(self.config.get("composed_k", 0) or 0),
+            decide_after_think=abstain == "after_think",
+            opens_think=abstain == "before_think",
         )
         continuous = bool(self.config.get("continuous_hints", False))
         if not getattr(self, "_logged_budgets", False):
@@ -393,7 +400,7 @@ class vLLMRollout(BaseRollout):
         turn_params = copy.deepcopy(sampling_params)
         turn_params.n = 1
         answer_params = copy.deepcopy(turn_params)
-        answer_params.stop = [config.answer_close]
+        answer_params.stop = [config.answer_close] + (["<abstain>"] if config.decide_after_think else [])
         answer_params.include_stop_str_in_output = False
 
         loop = HintLoop(
@@ -403,12 +410,25 @@ class vLLMRollout(BaseRollout):
             log=print,
         )
         states = loop.make_states([list(ids) for ids in raw_prompt_ids], hint_list_dups)
+        # Self-abstention RL that must see every rollout commit (method_a_self v3);
+        # validation still lets the model choose.
+        if self.config.get("abstain_force_commit", False) and not is_validate:
+            loop.force_commit(states)
 
         if continuous:
             loop.run_continuous(states)
         else:
             loop.run_rounds(states)
         loop.force_answers(states)
+
+        # Self-abstention RL scores the commit branch (see HintLoop.abstain_branches).
+        branches = int(self.config.get("abstain_branches", 0) or 0)
+        if branches > 0 and not is_validate:
+            texts = loop.abstain_branches(states, abstain, branches)
+            column = np.empty(len(texts), dtype=object)
+            for i, t in enumerate(texts):  # element-wise: equal-length lists would broadcast to 2-D
+                column[i] = t
+            prompts.non_tensor_batch["abstain_branches"] = column
 
         return states
 
@@ -433,8 +453,8 @@ class vLLMRollout(BaseRollout):
             document_mask.append(curr_masks[:width])
             decoded_responses.append(self.tokenizer.decode(curr_tokens[:width]))
 
-        response = pad_2d_list_to_length(response, self.pad_token_id).to(device)
-        document_mask = pad_2d_list_to_length(document_mask, 0).to(device)
+        response = pad_2d_list_to_length(response, self.pad_token_id, max_length=width).to(device)
+        document_mask = pad_2d_list_to_length(document_mask, 0, max_length=width).to(device)
         prompts.non_tensor_batch["completions"] = np.array(decoded_responses, dtype='object')
 
         return response, document_mask
@@ -445,7 +465,10 @@ class vLLMRollout(BaseRollout):
         # left-padded attention_mask
         attention_mask = prompts.batch['attention_mask']
         position_ids = prompts.batch['position_ids']
-        hint_list = prompts.non_tensor_batch["hint_exprs"]
+        # Single-turn tasks reach here only to force answers or abstain, and carry no hints.
+        hint_list = prompts.non_tensor_batch.get("hint_exprs")
+        if hint_list is None:
+            hint_list = [[] for _ in range(idx.size(0))]
 
         # used to construct attention_mask
         eos_token_id = prompts.meta_info['eos_token_id']
@@ -499,7 +522,7 @@ class vLLMRollout(BaseRollout):
                                                     use_tqdm=False,
                                                 )"""
             #import debugpy; debugpy.breakpoint()
-            states = self.agentic_loop(prompts, self.sampling_params, hint_list=hint_list)
+            states = self.agentic_loop(prompts, self.sampling_params, hint_list=hint_list, is_validate=is_validate)
 
             response, document_mask = self.process_agentic_outputs(prompts, states, idx.device)
 

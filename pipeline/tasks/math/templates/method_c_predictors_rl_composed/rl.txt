@@ -1,0 +1,9 @@
+Consider this problem with {num_subparts} independent subparts. To help solve it, an expert may have provided complete solutions to some subparts. If provided, assume that those solutions are correct.
+
+{subproblems}
+
+The following solution was generated for this problem:
+
+Solution: {solution}
+
+You need to verify whether this solution answers every subpart correctly. Think through this step by step in <think> </think> tags. When you are finished thinking, close with </think> and output <answer>1</answer> if the solution is correct, or <answer>0</answer> if incorrect. Output no other text within the <answer> </answer> tags. 

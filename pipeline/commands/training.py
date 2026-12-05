@@ -284,24 +284,30 @@ def train_sft(
         from pipeline.commands.inference import _wrap_composed_task
         task = _wrap_composed_task(task, method, task_name)
 
-    # Use task-specific filter if available, otherwise keep only correct
-    if hasattr(task, 'filter_for_sft'):
-        filtered_examples = task.filter_for_sft(
-            data,
-            include_wrong_valid_format=include_wrong_valid_format,
-            **({"nested_request": True}
-               if method is not None and method.nested_request else {}),
-        )
-        # Count categories for logging
-        num_correct = sum(1 for ex in filtered_examples if ex.get("correct", False))
-        num_wrong_valid = len(filtered_examples) - num_correct
-        print(f"Loaded {len(data)} examples, keeping {len(filtered_examples)} "
-              f"({num_correct} correct, {num_wrong_valid} wrong-valid-format)")
-    else:
-        # No custom filter: include_wrong_valid_format is task-specific, so a
-        # task without one has no way to judge a wrong answer's format.
-        filtered_examples = [ex for ex in data if ex.get("correct", False)]
-        print(f"Loaded {len(data)} examples, {len(filtered_examples)} correct ({100*len(filtered_examples)/len(data):.1f}%)")
+    def filter_for_sft(examples: list[dict]) -> list[dict]:
+        """Task filter (else correct only); abstained records (self-abstention SFT sets,
+        scripts/build_abstain_sft.py) bypass it, since only their <abstain> is trained."""
+        abstained = [ex for ex in examples if ex.get("abstained", False)]
+        rest = [ex for ex in examples if not ex.get("abstained", False)]
+        if hasattr(task, 'filter_for_sft'):
+            kept = task.filter_for_sft(
+                rest,
+                include_wrong_valid_format=include_wrong_valid_format,
+                **({"nested_request": True}
+                   if method is not None and method.nested_request else {}),
+            )
+        else:
+            # No custom filter: include_wrong_valid_format is task-specific, so a
+            # task without one has no way to judge a wrong answer's format.
+            kept = [ex for ex in rest if ex.get("correct", False)]
+        return kept + abstained
+
+    filtered_examples = filter_for_sft(data)
+    num_correct = sum(1 for ex in filtered_examples if ex.get("correct", False))
+    num_abstained = sum(1 for ex in filtered_examples if ex.get("abstained", False))
+    num_wrong_valid = len(filtered_examples) - num_correct - num_abstained
+    print(f"Loaded {len(data)} examples, keeping {len(filtered_examples)} "
+          f"({num_correct} correct, {num_abstained} abstained, {num_wrong_valid} wrong-valid-format)")
 
     if not filtered_examples:
         raise ValueError("No valid examples found in dataset!")
@@ -381,10 +387,44 @@ def train_sft(
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
+    # Abstained records carry a failed attempt before <abstain>; masking it needs a
+    # per-token loss mask, so these runs pre-tokenize and always hand TRL
+    # completion_only_loss=True, the prompt's mask bits carrying the
+    # --completion-only-loss choice instead.
+    mask_abstained = any(ex.get("abstained", False) for ex in filtered_examples)
+    if mask_abstained and mask_response_tokens:
+        raise ValueError("abstained records with mask_response_tokens are not supported")
+
     # Format data for SFT
     def format_examples(examples: list[dict]) -> list[dict]:
         formatted = []
-        if mask_response_tokens:
+        if mask_abstained:
+            from pipeline.core.utils import tokenize_with_abstain_mask
+
+            prompt_bit = 0 if completion_only_loss else 1
+            for ex in examples:
+                messages = ex["prompt"]
+                if messages and messages[-1]["role"] == "assistant":
+                    conversation, assistant_prefix = messages[:-1], messages[-1]["content"]
+                else:
+                    conversation, assistant_prefix = messages, ""
+                prompt = tokenizer.apply_chat_template(
+                    conversation, tokenize=False, add_generation_prompt=True,
+                )
+                completion = assistant_prefix + ex["generation"]
+                prompt_tokens = tokenizer.encode(prompt, add_special_tokens=False)
+                if ex.get("abstained", False):
+                    completion_tokens, mask = tokenize_with_abstain_mask(completion, tokenizer)
+                else:
+                    # EOS as TRL appends to plain completions; <abstain> is a stop string instead.
+                    completion_tokens = tokenizer.encode(completion, add_special_tokens=False)
+                    completion_tokens.append(tokenizer.eos_token_id)
+                    mask = [1] * len(completion_tokens)
+                formatted.append({
+                    "input_ids": prompt_tokens + completion_tokens,
+                    "completion_mask": [prompt_bit] * len(prompt_tokens) + mask,
+                })
+        elif mask_response_tokens:
             # Pre-tokenize with response masking for clean boundaries
             from pipeline.core.utils import tokenize_with_response_mask
 
@@ -449,6 +489,8 @@ def train_sft(
         return formatted
 
     print("Formatting for SFT...")
+    if mask_abstained:
+        print(f"  Training only <abstain> in {num_abstained} abstained examples")
     if mask_response_tokens:
         print("  Using segmented tokenization for response masking")
         print("  Masking \\n<response>...</response>\\n spans")
@@ -463,15 +505,7 @@ def train_sft(
     if eval_dataset_path is not None:
         print(f"Loading eval dataset from {eval_dataset_path}")
         eval_data = load_json(eval_dataset_path)
-        if hasattr(task, 'filter_for_sft'):
-            filtered_eval_examples = task.filter_for_sft(
-                eval_data,
-                include_wrong_valid_format=include_wrong_valid_format,
-                **({"nested_request": True}
-                   if method is not None and method.nested_request else {}),
-            )
-        else:
-            filtered_eval_examples = [ex for ex in eval_data if ex.get("correct", False)]
+        filtered_eval_examples = filter_for_sft(eval_data)
         if filtered_eval_examples:
             eval_dataset = Dataset.from_list(format_examples(filtered_eval_examples))
             print(f"Eval: {len(eval_dataset)}")
@@ -507,7 +541,7 @@ def train_sft(
         # never applied. Passed explicitly so the choice is visible. Full
         # sequence is the default because every RL parent was trained that
         # way, and the masked ablation (qwen3-4b-up4x-tok) scored lower.
-        completion_only_loss=completion_only_loss,
+        completion_only_loss=True if mask_abstained else completion_only_loss,
         logging_steps=10,
         save_strategy="epoch" if has_eval else "no",
         eval_strategy="epoch" if has_eval else "no",
@@ -1154,6 +1188,46 @@ def _guard_existing_run(
     )
 
 
+def _rl_method_derived_params(method, signature: dict, train_prompts_path: Path, reward_function_name: str,
+                              config_reward_params: dict, cli_params: dict) -> dict:
+    """+method.params for a registered RL method; its function's defaults stand for the rest.
+
+    Lowest to highest: the method config's own RL fields (reward_function after composed
+    routing, multi_turn, max_turns, max_hints, nested_request) and the reward_kwargs the
+    function takes; the config's rl_params; explicit train_rl flags (cli_params). Then what
+    follows from them unless set: composed hint methods get one hint per subpart
+    (max_hints = K) and the turns to use them; whole-chain self-abstention methods get
+    group_size from the prompts (rows per problem) and a train_batch_size that holds
+    whole groups.
+    """
+    params: dict = {}
+    if method is not None:
+        values = {"reward_function": reward_function_name, "allow_hint": method.allow_hint,
+                  "max_turns": method.max_turns, "max_hints": method.max_hints,
+                  "nested_request": method.nested_request}
+        params.update({k: values[k] for k in method.rl_settings if values[k] is not None})
+        params.update(config_reward_params)
+        params.update(method.rl_params)
+        if method.subpart_requests:
+            for key, value in (("max_hints", method.max_hints), ("max_turns", method.max_turns)):
+                if key in signature and key not in method.rl_params:
+                    params[key] = value
+    params.update(cli_params)
+    if "group_size" in signature and "group_size" not in params:
+        from pipeline.core.io import load_parquet_shards
+        from pipeline.core.rl_methods import rows_per_group
+
+        group_size = rows_per_group(load_parquet_shards(train_prompts_path))
+        if group_size is None:
+            raise ValueError(f"{train_prompts_path} does not hold whole hint chains of equal length; "
+                             f"recreate it with create_prompts --method {method.name if method else '?'}")
+        params["group_size"] = group_size
+    if "group_size" in params and "train_batch_size" in signature and "train_batch_size" not in params:
+        default = signature["train_batch_size"] or params["group_size"]
+        params["train_batch_size"] = max(1, default // params["group_size"]) * params["group_size"]
+    return params
+
+
 def train_rl(
     task_name: str,
     method_name: str | None = None,
@@ -1199,6 +1273,7 @@ def train_rl(
     success_loss_weight: float | None = None,
     success_interval: int | None = None,
     success_update_backbone: bool | None = None,
+    rl_method_name: str | None = None,
 ) -> Path:
     """
     Train RL model using verl (GRPO algorithm).
@@ -1248,10 +1323,16 @@ def train_rl(
         success_loss_weight: Weight for prefix-success BCE (method_e default: 0.1).
         success_interval: Predict success every L response tokens (default: 10).
         success_update_backbone: Whether BCE also updates the backbone (default: True).
+        rl_method_name: Registered RL method (verl/recipe/methods/) to run instead of
+            the method config's rl_method. A registered method's function owns the batch
+            sizes, lengths, steps, lr and reward; change them with the method config's
+            rl_params or --override +method.params.<name>=<value>.
 
     Returns:
         Path to trained model
     """
+    call_args = dict(locals())
+    import inspect
     import subprocess
     import os
     import torch
@@ -1274,6 +1355,29 @@ def train_rl(
     if method_name is not None:
         method = Method.load(method_name, task_name)
         method.set_compose_k(compose_k)
+
+    # A registered RL method (verl/recipe/methods/) replaces verl's PPO loop.
+    rl_method = rl_method_name or (method.rl_method if method is not None else None)
+    rl_signature: dict = {}
+    cli_params: dict = {}
+    if rl_method:
+        from pipeline.core.rl_methods import CLI_PARAMS, rl_method_params
+
+        rl_signature = rl_method_params(rl_method)
+        defaults = inspect.signature(train_rl).parameters
+        for arg, param in CLI_PARAMS.items():
+            if call_args[arg] != defaults[arg].default:
+                if param not in rl_signature:
+                    raise ValueError(f"RL method {rl_method!r} takes no {param} (set by --{arg.replace('_', '-')})")
+                cli_params[param] = call_args[arg]
+        cli_params.update({k: v for k, v in (reward_kwargs_overrides or {}).items() if k in rl_signature})
+        if success_loss_weight is not None or (method is not None and method.success_loss_weight is not None):
+            raise ValueError("Prefix success (method_e/method_f) runs verl's PPO loop; it cannot use an rl_method")
+        if method is not None and (unknown := sorted(set(method.rl_params) - set(rl_signature))):
+            raise ValueError(f"rl_params {unknown} are not parameters of RL method {rl_method!r}; "
+                             f"it takes {sorted(rl_signature)}")
+        if method is not None and (unknown := sorted(set(method.rl_settings) - set(rl_signature))):
+            raise ValueError(f"{method.name} sets {unknown}, which RL method {rl_method!r} does not take")
 
     # Validate mutual exclusion
     if base_model is not None and sft_model_path is not None:
@@ -1331,7 +1435,9 @@ def train_rl(
         actor_model = str(sft_model_path)
     elif method is not None and run_id:
         if success_only:
-            actor_model = str(Method.load("method_ac", task_name).rl_model_path(models_name, run_id))
+            source = Method.load("method_ac_composed" if method.composed else "method_ac", task_name)
+            source.set_compose_k(method.compose_k if method.composed else None)
+            actor_model = str(source.rl_model_path(models_name, run_id))
         else:
             actor_model = str(method.sft_model_path(models_name, run_id))
     else:
@@ -1454,8 +1560,8 @@ def train_rl(
                 f"--method {method.name if method else '<method>'} --split {split}"
             )
         raise FileNotFoundError(f"{flag} not found: {prompts_path}\n  {detail}")
-    if not actor_model.startswith("/") and "/" in actor_model:
-        # Relative path (not a HuggingFace model ID like "Qwen/Qwen2.5-1.5B")
+    if not actor_model.startswith("/") and Path(actor_model).exists():
+        # Relative local path; anything else is a HuggingFace ID like "Qwen/Qwen2.5-1.5B"
         actor_model = str(Path(actor_model).resolve())
 
     # Get reward function name and other config from method
@@ -1496,11 +1602,37 @@ def train_rl(
 
     # Composed rollouts answer K subproblems; the shared wrapper splits them and
     # scores each with the scorer the method would use uncomposed.
-    if method is not None and method.composed:
+    if method is not None and method.composed and not method.predictor:
         reward_kwargs["base_reward_path"] = str(Path(reward_function_path).resolve())
         reward_kwargs["base_reward_name"] = reward_function_name
         reward_function_path = repo_root / "verl/recipe/shared/composed_reward.py"
         reward_function_name = "compute_score"
+
+    # Per-sample tasks score <abstain> through the shared wrapper, which also passes any
+    # other scorer name (a registered method picks its own) through to the task's file
+    # or, composed, to composed_reward. Batch tasks (LeetCode) define compute_score_abstain.
+    task = get_task(task_name)
+    abstain_position = method.abstain if method is not None else None
+    if task.rl_reward_manager != "batch" and (reward_function_name == "compute_score_abstain"
+                                              or abstain_position is not None):
+        if "base_reward_name" in reward_kwargs:
+            reward_kwargs.pop("base_reward_name")  # the scorer name asked for at runtime
+        reward_kwargs["abstain_base_path"] = str(Path(reward_function_path).resolve())
+        reward_function_path = repo_root / "verl/recipe/shared/abstain_reward.py"
+        if not rl_method and method is not None and method.reward_function == "compute_score_abstain":
+            reward_kwargs["abstain_base_name"] = "compute_score"
+        reward_function_name = method.reward_function if (method is not None and not rl_method) else "compute_score"
+    if (abstain_position is not None and not rl_method
+            and reward_function_name == "compute_score_abstain"):
+        reward_kwargs.setdefault("abstain_position_allowed", abstain_position)
+
+    # A registered method takes the scorer settings it declares as parameters, and
+    # writes them into the reward kwargs itself.
+    config_reward_params = {}
+    if rl_method:
+        config_reward_params = {k: reward_kwargs.pop(k) for k in list(reward_kwargs) if k in rl_signature}
+        rl_params_out = _rl_method_derived_params(method, rl_signature, train_prompts_path, reward_function_name,
+                                                  config_reward_params, cli_params)
 
     # Create output directories
     checkpoints_dir.mkdir(parents=True, exist_ok=True)
@@ -1522,10 +1654,12 @@ def train_rl(
                 if not isinstance(experiment_name, str) or not experiment_name:
                     raise ValueError(f"Invalid trainer.experiment_name in {saved_config_path}")
 
-    # Get task's system message and assistant prefix for runtime template application
-    task = get_task(task_name)
+    # Get task's system message and assistant prefix for runtime template application.
+    # A method that abstains before thinking has no prefix: its first token is the decision.
     system_message = getattr(task, "system_message", None)
     assistant_prefix = getattr(task, "assistant_prefix", None)
+    if abstain_position == "before_think":
+        assistant_prefix = ""
 
     # Logger config
     logger_config = "['wandb','console']" if wandb else "['console']"
@@ -1537,7 +1671,12 @@ def train_rl(
     print(f"Actor Model: {actor_model}")
     print(f"Train Prompts: {train_prompts_path}")
     print(f"Val Prompts: {val_prompts_path or 'None (no validation)'}")
-    print(f"Reward Function: {reward_function_path}:{reward_function_name}")
+    if rl_method:
+        print(f"RL Method: verl/recipe/methods/{rl_method}.py")
+        print(f"RL Method Params (others: the function's defaults): {rl_params_out}")
+        print(f"Reward File: {reward_function_path}")
+    else:
+        print(f"Reward Function: {reward_function_path}:{reward_function_name}")
     print(f"Reward Kwargs: {reward_kwargs}")
     print(f"Multi-Turn: {allow_hint}")
     if interaction_name:
@@ -1549,9 +1688,10 @@ def train_rl(
     print(f"Output Model: {output_path}")
     print(f"Project: {project_name}")
     print(f"Experiment: {experiment_name}")
-    print(f"Batch Size: {train_batch_size}")
-    print(f"Learning Rate: {learning_rate}")
-    print(f"Total Steps: {total_steps}")
+    if not rl_method:
+        print(f"Batch Size: {train_batch_size}")
+        print(f"Learning Rate: {learning_rate}")
+        print(f"Total Steps: {total_steps}")
     print(f"GPUs per Node: {n_gpus_per_node} (tensor_parallel_size={tensor_parallel_size})")
     print(f"Wandb: {wandb}")
     if save_hint_bests:
@@ -1578,28 +1718,36 @@ def train_rl(
     train_files_value = _hydra_files_value(train_prompts_path)
     val_files_value = _hydra_files_value(val_prompts_path) if val_prompts_path else train_files_value
 
-    # Build verl command
-    cmd = [
-        "python3", "-m", "verl.trainer.main_ppo",
-        f"hydra.run.dir={checkpoints_dir}",
-        "algorithm.adv_estimator=grpo",
-        f"data.train_files={train_files_value}",
-        f"data.val_files={val_files_value}",
+    # Hint levels come from the prompt for fixed-level methods, from the rollout otherwise.
+    prompt_hint_levels = method is not None and method.fixed_hint_levels
+
+    # The settings a registered RL method owns: its function supplies them.
+    method_settings = [
         f"data.train_batch_size={train_batch_size}",
         f"data.val_batch_size={val_batch_size}",
         f"data.max_prompt_length={max_prompt_length}",
         f"data.max_response_length={max_response_length}",
-        f"data.hint_metrics_source={'prompt' if method_name in {'method_ac', 'method_e', 'method_f'} else 'rollout'}",
-        f"custom_reward_function.path={reward_function_path}",
         f"custom_reward_function.name={reward_function_name}",
+        f"actor_rollout_ref.actor.optim.lr={learning_rate}",
+        f"actor_rollout_ref.actor.ppo_mini_batch_size={train_batch_size}",
+        f"actor_rollout_ref.rollout.n={n_samples}",
+        f"trainer.total_training_steps={total_steps}",
+    ]
+
+    # Build verl command
+    cmd = [
+        "python3", "-m", "recipe.methods.utils.main" if rl_method else "verl.trainer.main_ppo",
+        f"hydra.run.dir={checkpoints_dir}",
+        "algorithm.adv_estimator=grpo",
+        f"data.train_files={train_files_value}",
+        f"data.val_files={val_files_value}",
+        f"data.hint_metrics_source={'prompt' if prompt_hint_levels else 'rollout'}",
+        f"custom_reward_function.path={reward_function_path}",
         f"actor_rollout_ref.model.path={actor_model}",
         "actor_rollout_ref.model.use_remove_padding=True",
         "actor_rollout_ref.actor.use_dynamic_bsz=True",
-        f"actor_rollout_ref.actor.optim.lr={learning_rate}",
-        f"actor_rollout_ref.actor.ppo_mini_batch_size={train_batch_size}",
         f"actor_rollout_ref.actor.use_kl_loss={not success_only}",
         "actor_rollout_ref.actor.ppo_micro_batch_size=8",
-        f"actor_rollout_ref.rollout.n={n_samples}",
         f"actor_rollout_ref.rollout.max_model_len={max_model_len}",
         "actor_rollout_ref.rollout.log_prob_micro_batch_size=4",
         f"actor_rollout_ref.rollout.tensor_model_parallel_size={tensor_parallel_size}",
@@ -1617,9 +1765,13 @@ def train_rl(
         f"trainer.max_actor_ckpt_to_keep={max_ckpt_to_keep if max_ckpt_to_keep is not None else 'null'}",
         f"trainer.project_name={project_name}",
         f"trainer.experiment_name={experiment_name}",
-        f"trainer.total_training_steps={total_steps}",
         f"trainer.rollout_data_dir={rollouts_dir}",
     ]
+    if rl_method:
+        cmd.append(f"+method.name={rl_method}")
+        cmd += [f"+method.params.{k}={v}" for k, v in rl_params_out.items()]
+    else:
+        cmd += method_settings
 
     # Resume into this run's own wandb run rather than forking a new one. Read
     # by the vendored verl tracking.Tracking; harmless when wandb is off.
@@ -1652,27 +1804,35 @@ def train_rl(
         if system_message:
             escaped_system = system_message.replace('"', '\\"')
             cmd.append(f'+data.runtime_system_message="{escaped_system}"')
-        if assistant_prefix:
+        if assistant_prefix is not None:
+            # An empty prefix is passed too: verl's dataset defaults to a <think> prefix.
             escaped_prefix = assistant_prefix.replace('"', '\\"')
             cmd.append(f'+data.runtime_assistant_prefix="{escaped_prefix}"')
+    if abstain_position is not None:
+        cmd.append(f"+actor_rollout_ref.rollout.abstain={abstain_position}")
 
     # vLLM rollout (verl's default backend and default sync mode; the SGLang
     # backend and the async rollout modes were never used by any recorded run).
-    # Add allow_hint flag for multi-turn hint generation
-    if allow_hint:
-        cmd.append("allow_hint=True")
-    # Add max_hints limit for rollout
-    if max_hints is not None:
-        cmd.append(f"+actor_rollout_ref.rollout.max_hints={max_hints}")
-    # Add max_turns for loop bound (model gets extra turns after hints exhausted)
-    cmd.append(f"+actor_rollout_ref.rollout.max_turns={max_turns}")
-    # Inline <request></request>: the rollout keeps the think block open across
-    # hint exchanges instead of closing and reopening it around each one.
-    if method is not None and method.nested_request:
-        cmd.append("+actor_rollout_ref.rollout.nested_request=True")
+    # Hint-loop settings: a registered method's function sets its own.
+    if not rl_method:
+        # Add allow_hint flag for multi-turn hint generation
+        if allow_hint:
+            cmd.append("allow_hint=True")
+        # Add max_hints limit for rollout
+        if max_hints is not None:
+            cmd.append(f"+actor_rollout_ref.rollout.max_hints={max_hints}")
+        # Add max_turns for loop bound (model gets extra turns after hints exhausted)
+        cmd.append(f"+actor_rollout_ref.rollout.max_turns={max_turns}")
+        # Inline <request></request>: the rollout keeps the think block open across
+        # hint exchanges instead of closing and reopening it around each one.
+        if method is not None and method.nested_request:
+            cmd.append("+actor_rollout_ref.rollout.nested_request=True")
     # Composed hint methods: <request>i</request> asks for subpart i's solution.
     if method is not None and method.subpart_requests:
         cmd.append(f"+actor_rollout_ref.rollout.subpart_requests={method.compose_k}")
+    elif method is not None and method.composed and not method.predictor:
+        # Forced answers and abstention branches open <answer_1> and close </answer_K>.
+        cmd.append(f"+actor_rollout_ref.rollout.composed_k={method.compose_k}")
 
     # Add reward kwargs if specified in method config
     # Use + prefix to add new config keys
@@ -1699,6 +1859,11 @@ def train_rl(
     env = os.environ.copy()
     env["HYDRA_FULL_ERROR"] = "1"
     env["VLLM_ATTENTION_BACKEND"] = "XFORMERS"
+    if rl_method:
+        # recipe.methods lives under verl/ (this checkout's copy, not an installed one), and
+        # the *_v3 methods import pipeline.core.abstention from the repo root in Ray workers.
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (str(repo_root / "verl"), str(repo_root), env.get("PYTHONPATH")) if p)
 
     print(f"Running verl training...")
     print(f"Command: {' '.join(cmd[:5])}...")

@@ -5,3 +5,5 @@ template_variant: baseline_composed
 composed: true
 reward_function: compute_score
 reward_kwargs: {}
+# RL loop: verl/recipe/methods/baseline.py
+rl_method: baseline

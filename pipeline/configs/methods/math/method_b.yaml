@@ -22,3 +22,5 @@ reward_kwargs:
   # hint_penalty is; more than 2 of them scores 0.
   exhausted_penalty: 0.2
   max_exhausted_requests: 2
+# RL loop: verl/recipe/methods/method_b.py
+rl_method: method_b

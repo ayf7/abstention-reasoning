@@ -8,7 +8,8 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from pipeline.core.io import is_parquet_prompts_path, load_json, load_prompts, save_json
+from pipeline.core.io import is_parquet_prompts_path, json_exists, load_json, load_prompts, save_json
+from pipeline.core.generation_checkpoint import GenerationCheckpoint
 from pipeline.core.generator import Generator, GenerationConfig, AsyncGenerator
 from pipeline.core.method import Method, resolve_data_name, resolve_models_name
 from pipeline.core.utils import extract_answer, model_short_name
@@ -532,8 +533,9 @@ def drop_exhausted_records(records: list[dict]) -> tuple[list[dict], int]:
 
 
 def _wrap_composed_task(task, method, task_name: str):
-    """Composed methods grade K subparts per datapoint; see pipeline/core/composed.py."""
-    if method is None or not method.composed:
+    """Composed methods grade K subparts per datapoint; see pipeline/core/composed.py.
+    Composed predictors (method_a/c_composed) answer one 0/1 label, graded as usual."""
+    if method is None or not method.composed or method.predictor:
         return task
     from pipeline.core.composed import ComposedTask, check_composed_task
     check_composed_task(task_name)
@@ -558,6 +560,37 @@ def subpart_force_order(pass_rates: list[float] | None, k: int, rng) -> list[int
     if pass_rates:
         ids.sort(key=lambda i: pass_rates[i - 1])
     return ids
+
+
+# Per-sample fields an "all" record keeps, when the generator produced them.
+_SAMPLE_FIELDS = ("finish_reason", "token_count", "correct", "metadata", "forced_answer", "answer_truncated",
+                  "num_hints", "turns", "total_token_count")
+
+
+def all_samples_record(prompt_data: dict, samples: list[dict], task, primitive: dict, executor=None) -> dict:
+    """One record per prompt holding every sample (--sample-strategy all), with its pass rate.
+
+    `correct` (any sample passed) and an empty `metadata` keep the record-level summaries working.
+    """
+    def _check(sample):
+        is_correct, meta = task.check_correctness(primitive, sample["text"])
+        return {**sample, "correct": is_correct, "metadata": meta}
+
+    scored = list(executor.map(_check, samples)) if executor is not None else [_check(s) for s in samples]
+    n_correct = sum(s["correct"] for s in scored)
+    record = {
+        "index": prompt_data["index"],
+        "variant": prompt_data.get("variant", "unknown"),
+        "prompt": prompt_data["prompt"],
+        "samples": [{"generation": s["text"], **{k: s[k] for k in _SAMPLE_FIELDS if k in s}} for s in scored],
+        "pass_rate": n_correct / len(scored),
+        "num_correct_samples": n_correct,
+        "num_samples": len(scored),
+        "correct": n_correct > 0,
+        "metadata": {},
+    }
+    copy_source_fields(record, prompt_data)
+    return record
 
 
 def copy_source_fields(record: dict, prompt_data: dict) -> None:
@@ -615,12 +648,14 @@ def generate(
     data_name: str | None = None,
     models_name: str | None = None,
     compose_k: int | None = None,
+    checkpoint_every: int = 100,
+    _checkpoint_stage: str | None = None,
 ) -> Path:
     """
     Generate model outputs on prompts.
 
     Supports resumption - if output file exists, skips already-completed indices.
-    Saves after each batch for crash recovery.
+    Raw generations are saved atomically in chunks for crash recovery.
 
     Args:
         task_name: Name of task
@@ -670,11 +705,14 @@ def generate(
         data_name: Data directory name (default: task_name)
         models_name: Models directory name (default: data_name)
         compose_k: Problems per datapoint for composed methods (selects the k{K} prompts/dataset)
+        checkpoint_every: Async requests per checkpoint (default 100). Synchronous
+            calls retain their batch boundaries. 0 disables raw checkpoints.
         ... generation config ...
 
     Returns:
         Path to created dataset file
     """
+    checkpoint_options = locals().copy()
     task = get_task(task_name)
 
     data_name = resolve_data_name(task_name, data_name)
@@ -709,6 +747,13 @@ def generate(
                   "graded pass rate (method config requested multi-turn).")
         multi_turn = False
     subpart_k = _check_subpart_generation(method, multi_turn, use_async)
+    if sample_strategy == "all":
+        clash = [f for f, on in (("--retry-truncated", retry_truncated), ("--retry-incorrect", retry_incorrect),
+                                 ("--drop-exhausted", drop_exhausted), ("composed subpart requests", subpart_k))
+                 if on]
+        if num_samples < 2 or clash:
+            raise ValueError("--sample-strategy all keeps every sample of --num-samples >= 2"
+                             + (f"; it does not combine with {', '.join(clash)}" if clash else ""))
 
     # Resolve model shortcuts (sft, rl)
     actual_model_name = model_name
@@ -759,8 +804,22 @@ def generate(
         nested_request=method.nested_request if method else False,
         answer_budget=answer_budget,
         subpart_requests=subpart_k,
+        abstain_after_think=method is not None and method.abstain == "after_think",
     )
-    generator = Generator(config)
+    if checkpoint_every and hint_schedule_from is not None:
+        checkpoint_options["hint_schedule_rows"] = load_json(hint_schedule_from)
+    checkpoint = GenerationCheckpoint(
+        output_path, "generate", prompts_data, config, checkpoint_options,
+        checkpoint_every,
+        stage=_checkpoint_stage or (
+            "-".join(
+                name for name, enabled in (
+                    ("retry-incorrect", retry_incorrect), ("retry-truncated", retry_truncated),
+                ) if enabled
+            ) or "main"
+        ),
+    )
+    generator = checkpoint.wrap(Generator(config), config)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Shared pool for the per-sample correctness checks in select_best_sample.
@@ -785,13 +844,16 @@ def generate(
     total_attempts = (max_retries + 1) if retry_truncated else 1
     for attempt in range(total_attempts):
         if attempt > 0:
-            config.seed = seed + attempt * 1000
+            config.seed = seed + attempt * 1000 if seed is not None else None
             print(f"\n=== Retry truncated attempt {attempt}/{max_retries} (seed={config.seed}) ===")
 
         # Check for existing output (for resumption)
         records_by_index = {}
-        if output_path.exists():
-            existing_records = load_json(output_path)
+        if checkpoint.enabled or json_exists(output_path):
+            existing_records = (
+                checkpoint.initial_records if checkpoint.enabled and attempt == 0
+                else load_json(output_path)
+            )
             records_by_index = {r["index"]: r for r in existing_records}
 
             if retry_incorrect:
@@ -949,7 +1011,7 @@ def generate(
             print(f"Running async generation on {len(all_prompts)} prompts"
                   + (f" x {num_samples} samples = {len(rep_prompts)} rollouts..."
                      if num_samples > 1 else "..."))
-            async_generator = AsyncGenerator(config)
+            async_generator = checkpoint.wrap(AsyncGenerator(config), config)
             try:
                 rep_results = asyncio.run(
                     async_generator.generate_with_hints_async(
@@ -983,6 +1045,10 @@ def generate(
                     "variant": prompt_data.get("variant", "unknown"),
                 }
 
+                if sample_strategy == "all":
+                    records_by_index[prompt_data["index"]] = all_samples_record(
+                        prompt_data, gen_samples, task, primitive, correctness_pool)
+                    continue
                 if num_samples > 1:
                     # Seed per problem index so a rerun picks the same sample.
                     _rng = random.Random((seed or 0) + prompt_data["index"])
@@ -1084,7 +1150,7 @@ def generate(
             n_no_correct = 0  # dropped by strategy="random_correct"
 
             async def _async_generate_with_retries():
-                async_generator = AsyncGenerator(config)
+                async_generator = checkpoint.wrap(AsyncGenerator(config), config)
                 try:
                     return await _async_generate_inner(async_generator)
                 finally:
@@ -1096,7 +1162,7 @@ def generate(
 
                 for retry_attempt in range(max_retries + 1 if retry_truncated else 1):
                     if retry_attempt > 0:
-                        config.seed = seed + retry_attempt * 1000
+                        config.seed = seed + retry_attempt * 1000 if seed is not None else None
                         # Filter to truncated only
                         truncated_indices = {idx for idx, r in records_by_index.items() if r.get("finish_reason") == "length"}
                         current_prompts = [p for p in prompts_data if p["index"] in truncated_indices]
@@ -1120,6 +1186,10 @@ def generate(
                             "variant": prompt_data.get("variant", "unknown"),
                         }
 
+                        if sample_strategy == "all":
+                            records_by_index[prompt_data["index"]] = all_samples_record(
+                                prompt_data, gen_samples, task, primitive, correctness_pool)
+                            continue
                         if num_samples > 1:
                             _rng = random.Random((seed or 0) + prompt_data["index"])
                             best_sample = select_best_sample(
@@ -1235,6 +1305,10 @@ def generate(
                     "variant": prompt_data.get("variant", "unknown"),
                 }
 
+                if sample_strategy == "all":
+                    records_by_index[prompt_data["index"]] = all_samples_record(
+                        prompt_data, gen_samples, task, primitive, correctness_pool)
+                    continue
                 if num_samples > 1:
                     # Seed per problem index so a rerun picks the same sample.
                     _rng = random.Random((seed or 0) + prompt_data["index"])
@@ -1341,6 +1415,7 @@ def generate_until_target(
             **generate_kwargs,
             seed=(seed if seed is None else seed + round_idx * 1000),
             retry_incorrect=(round_idx > 0),
+            _checkpoint_stage=f"oversample-{round_idx}",
         )
         generate_kwargs["output_path"] = output_path
 
@@ -1476,6 +1551,7 @@ def resolve_eval_output_path(
     split: str,
     num_samples: int = 1,
     no_hints: bool = False,
+    no_abstain: bool = False,
 ) -> Path:
     """Default `evaluate()` output path: inside the run that produced the results.
 
@@ -1486,7 +1562,7 @@ def resolve_eval_output_path(
     eval already exists on disk before paying to regenerate it.
     """
     samples_suffix = f"_{num_samples}s" if num_samples > 1 else ""
-    hint_suffix = "_nohint" if no_hints else ""
+    hint_suffix = ("_nohint" if no_hints else "") + ("_noabstain" if no_abstain else "")
     compose_suffix = f"_k{method.compose_k}" if getattr(method, "composed", False) else ""
     suffix = f"{compose_suffix}{samples_suffix}{hint_suffix}"
     if model_name in ("sft", "rl"):
@@ -1522,6 +1598,8 @@ def evaluate(
     data_name: str | None = None,
     models_name: str | None = None,
     compose_k: int | None = None,
+    checkpoint_every: int = 100,
+    no_abstain: bool = False,
 ) -> Path:
     """
     Evaluate a model on prompts and compute metrics.
@@ -1538,14 +1616,19 @@ def evaluate(
         no_hints: Counterfactual eval -- ban the hint request so the model must
             answer on its own. Everything else about the eval is unchanged, so
             the drop against a normal run measures what the hints were worth.
+        no_abstain: Counterfactual eval -- ban <abstain> so the model must answer;
+            gives the model's own pass rate at each hint level when committing.
         data_name: Data directory name (default: task_name)
         models_name: Models directory name (default: data_name)
         compose_k: Problems per datapoint for composed methods (selects the k{K} prompts)
+        checkpoint_every: Requests per raw-generation checkpoint (default 100).
+            Synchronous chunks align to whole batches. 0 disables checkpoints.
         ... generation config ...
 
     Returns:
         Path to results file
     """
+    checkpoint_options = locals().copy()
     task = get_task(task_name)
 
     data_name = resolve_data_name(task_name, data_name)
@@ -1589,7 +1672,7 @@ def evaluate(
                 "Use --method to auto-derive paths, or --output for explicit paths."
             )
         output_path = resolve_eval_output_path(
-            method, model_name, models_name, run_id, split, num_samples, no_hints,
+            method, model_name, models_name, run_id, split, num_samples, no_hints, no_abstain,
         )
 
     # Load prompts. `rl_*` splits are written as parquet (primitives + a
@@ -1621,8 +1704,13 @@ def evaluate(
         nested_request=method.nested_request if method else False,
         ban_hint_requests=no_hints,
         subpart_requests=_check_subpart_generation(method, multi_turn, use_async),
+        ban_abstain=no_abstain,
+        abstain_after_think=method is not None and method.abstain == "after_think",
     )
-    generator = Generator(config)
+    checkpoint = GenerationCheckpoint(
+        output_path, "evaluate", prompts_data, config, checkpoint_options, checkpoint_every,
+    )
+    generator = checkpoint.wrap(Generator(config), config)
 
     # Generate
     prompts = [p["prompt"] for p in prompts_data]
@@ -1649,7 +1737,7 @@ def evaluate(
             expanded_prompts = [p for p in prompts for _ in range(num_samples)]
             expanded_gts = [gt for gt in ground_truths for _ in range(num_samples)]
             print(f"Running async multi-turn generation on {len(prompts)} prompts x {num_samples} samples...")
-            async_generator = AsyncGenerator(config)
+            async_generator = checkpoint.wrap(AsyncGenerator(config), config)
             try:
                 expanded_results = asyncio.run(
                     async_generator.generate_with_hints_async(
@@ -1669,7 +1757,7 @@ def evaluate(
             ]
         else:
             print(f"Running async multi-turn generation on {len(prompts)} prompts...")
-            async_generator = AsyncGenerator(config)
+            async_generator = checkpoint.wrap(AsyncGenerator(config), config)
             try:
                 generations = asyncio.run(
                     async_generator.generate_with_hints_async(
@@ -1685,7 +1773,7 @@ def evaluate(
         import asyncio
 
         print(f"Running async generation on {len(prompts)} prompts...")
-        async_generator = AsyncGenerator(config)
+        async_generator = checkpoint.wrap(AsyncGenerator(config), config)
         try:
             generations = asyncio.run(
                 async_generator.generate_async(prompts, num_samples=num_samples)
@@ -1784,7 +1872,7 @@ def evaluate(
 
     def _skip_correctness_check(pd: dict) -> bool:
         return (
-            method_name in ("method_a", "method_c")
+            method is not None and method.predictor
             and not _is_binary_verifier_ground_truth(pd.get("ground_truth", {}))
         )
 
@@ -2142,6 +2230,97 @@ def _combine_verifier_eval_multisample(
             }
             final_details.append(detail)
     return final_details
+
+
+def _runtime_verdict(job: tuple) -> dict:
+    from pipeline.tasks.leetcode.verifier import runtime
+
+    index, sample, spec, code, tests, metadata = job
+    return {
+        **metadata,
+        "index": index,
+        "sample": sample,
+        **runtime.evaluate(spec, code, tests, tests["gold"]),
+    }
+
+
+def evaluate_runtime(
+    results_path: Path,
+    data_name: str,
+    output_path: Path | None = None,
+    workers: int = 8,
+) -> Path:
+    """Benchmark correct LeetCode answers against cached reference timings."""
+    import sys
+    from concurrent.futures import ProcessPoolExecutor
+
+    from pipeline.core.method import DATA_ROOT
+    from pipeline.tasks.leetcode import limit_tests
+    from pipeline.tasks.leetcode.task import extract_code
+
+    if workers < 1:
+        raise ValueError("workers must be positive")
+    results_path = Path(results_path)
+    output_path = (
+        Path(output_path)
+        if output_path
+        else results_path.with_name(f"{results_path.stem}_runtime.json")
+    )
+    if output_path.resolve() == results_path.resolve():
+        raise ValueError("Runtime output must not overwrite the evaluation results")
+    results = load_json(results_path)
+    tests = load_json(DATA_ROOT / data_name / "runtime_tests.json")
+    problems = {
+        p["index"]: p
+        for p in load_json(DATA_ROOT / data_name / "problems" / "primitives.json")
+    }
+    jobs = []
+    for detail in results["details"]:
+        for sample_index, sample in enumerate(detail.get("samples", [detail])):
+            code = sample["correct"] and extract_code(sample["generation"])
+            if not code:
+                continue
+            if detail.get("source_indices"):
+                raise ValueError(
+                    "Runtime evaluation does not support composed problems"
+                )
+            index = detail.get("source_index", detail["index"])
+            problem = problems[index]
+            if problem.get("mode") == "stdio":
+                raise ValueError(
+                    "Runtime evaluation requires function-call problems, not stdio"
+                )
+            spec = {
+                "setup": problem["setup"],
+                "entry": problem["entry"],
+                "nodes": limit_tests.node_args(problem["starter_code"]),
+            }
+            metadata = {"prompt_index": detail["index"]}
+            for key in ("hint_level", "selected_hint_level"):
+                if key in detail:
+                    metadata[key] = detail[key]
+            jobs.append((index, sample_index, spec, code, tests[str(index)], metadata))
+
+    verdicts = []
+    if jobs:
+        # The existing runtime driver accesses the CPython 3.12 thread-state layout.
+        if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+            raise RuntimeError("LeetCode runtime evaluation requires CPython 3.12")
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            verdicts = list(executor.map(_runtime_verdict, jobs))
+    slower = sum(v["slower"] for v in verdicts)
+    print(f"{slower} of {len(verdicts)} correct answers are slower than gold")
+    save_json(
+        output_path,
+        {
+            "results": str(results_path),
+            "num_correct": len(verdicts),
+            "num_slower": slower,
+            "details": verdicts,
+        },
+    )
+    print(f"Saved results to {output_path}")
+    return output_path
 
 
 def combine_verifier_eval(

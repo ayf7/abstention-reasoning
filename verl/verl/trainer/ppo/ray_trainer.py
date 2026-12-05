@@ -1293,6 +1293,7 @@ class RayPPOTrainer:
                 success_policy_frontier=getattr(self, "success_policy_frontier", None),
             )
             if self.config.trainer.get("val_only", False):
+                logger.finish()
                 return
 
         # add tqdm
@@ -1675,4 +1676,8 @@ class RayPPOTrainer:
                 if is_last_step:
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
+                    logger.finish()
                     return
+
+        progress_bar.close()
+        logger.finish()

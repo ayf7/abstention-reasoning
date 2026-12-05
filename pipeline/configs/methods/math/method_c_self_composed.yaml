@@ -1,0 +1,12 @@
+template_variant: method_c_self_composed
+composed: true
+reward_kwargs:
+  compose_aggregate: min
+abstain: after_think
+# RL settings live in verl/recipe/methods/method_c_self_v3.py (v1/v2 runs used rl_method: method_c_self).
+rl_method: method_c_self_v3
+rl_params:
+  max_prompt_length: 2048
+  max_response_length: 4096
+  think_budget: 3584
+  answer_budget: 512

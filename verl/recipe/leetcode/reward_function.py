@@ -18,6 +18,10 @@ nested request grammar scores 0.0, a pass loses hint_penalty per hint used,
 and every request made after the hints ran out costs exhausted_penalty (more
 than max_exhausted_requests of them scores 0.0), as in the math recipe.
 
+The self-abstention methods (compute_score_abstain) may write <abstain> instead of
+answering: abstain_score where the method abstains, 0.0 elsewhere
+(verl/recipe/shared/abstain_reward.py).
+
 The whole step's responses go to the service in one call. The service
 address comes from $VERIFIER_SOCKET, which `train_rl` sets after starting
 the service.
@@ -50,6 +54,12 @@ _GRAMMAR_SPEC = importlib.util.spec_from_file_location(
 )
 _grammar = importlib.util.module_from_spec(_GRAMMAR_SPEC)
 _GRAMMAR_SPEC.loader.exec_module(_grammar)
+
+_ABSTAIN_SPEC = importlib.util.spec_from_file_location(
+    "abstain_reward", Path(__file__).resolve().parents[1] / "shared" / "abstain_reward.py"
+)
+_abstain = importlib.util.module_from_spec(_ABSTAIN_SPEC)
+_ABSTAIN_SPEC.loader.exec_module(_abstain)
 
 
 def compute_score(
@@ -84,6 +94,31 @@ def compute_score(
                 "infra_error": float(r["verdict"] == INFRA_ERROR),
             }
         )
+    return scores
+
+
+def compute_score_abstain(
+    data_sources,
+    solution_strs,
+    ground_truths,
+    extra_infos=None,
+    uids=None,
+    abstain_position_allowed="after_think",
+    abstain_score=0.5,
+    format_score=0.1,
+    forced=None,
+    forced_penalty=0.0,
+    **kwargs,
+):
+    """compute_score, plus abstain_score for a response that writes <abstain> where the method
+    abstains (abstain_position_allowed). Abstaining is not charged forced_penalty: a rollout
+    whose thinking ran out and then abstained (method_c_self) did not answer. An <abstain>
+    anywhere else scores as the answer it is not: 0."""
+    scores = compute_score(data_sources, solution_strs, ground_truths, extra_infos, uids,
+                           format_score=format_score, forced=forced, forced_penalty=forced_penalty)
+    for sc, s in zip(scores, solution_strs):
+        _abstain.apply_abstain(sc, s, abstain_position_allowed, abstain_score)
+        sc["correct"] = float(sc["correct"])
     return scores
 
 

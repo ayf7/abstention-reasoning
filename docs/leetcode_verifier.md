@@ -92,6 +92,45 @@ evaluate   ──┘  │            ──► worker 1 (pinned) ──fork─�
 
 **Evaluation.** `BaseTask.check_correctness_batch` (default: loop over `check_correctness`, so other tasks are unchanged). The LeetCode task overrides it to send the batch to the service. Results record verdict and CPU time per sample.
 
+## Optional runtime evaluation
+
+This is a separate post-processing command for function-call LeetCode answers,
+typically from `leetcode_o2` or `leetcode_o3`. It does not generate answers,
+change ordinary correctness scores, or participate in training.
+
+After ordinary `pipeline evaluate` has produced a results JSON:
+
+```bash
+python3.12 -m pipeline evaluate_runtime \
+  --results models/leetcode_o3/baseline_rl/RUN_ID/evals/eval.json \
+  --data-name leetcode_o3 \
+  --workers 1
+```
+
+Use CPython 3.12 on Linux with the Landlock/seccomp libraries required by the
+existing verifier. The runtime driver's deep-recursion support uses CPython
+3.12 internals; other Python versions are rejected explicitly.
+The dataset needs `problems/primitives.json` (or its shards) and
+`runtime_tests.json`, including cached gold measurements. Measure gold on the
+**same hardware** as submissions; this command consumes those measurements
+and does not regenerate them or request model replies.
+
+Only samples marked correct with nonempty extracted answer code are timed.
+Both single- and multi-sample evaluation formats are accepted. Method AC's
+`source_index` selects the original primitive; timing reports preserve prompt
+indices, sample positions, and supplied hint-level metadata. Timing uses the
+original function `entry`, not correctness-only `test_entry` wrappers.
+Composed problems and stdin/stdout programs are not supported here.
+
+The default report is beside the input as `<eval_stem>_runtime.json`; pass
+`--output PATH` to override it. Reports contain `num_correct` (answers actually
+benchmarked), `num_slower`, and per-answer series/limit verdicts, including
+runtime ratios, slope gaps, and output differences where applicable.
+“Slower” follows the existing runtime helper's growth, timeout/crash, and
+large constant-factor rules; it is not simply any measured ratio above one.
+Output differences on stress inputs remain diagnostics, not revised
+correctness grades. No changes are made to the original evaluation results.
+
 ## Validation checklist
 
 | Check | Pass criterion |

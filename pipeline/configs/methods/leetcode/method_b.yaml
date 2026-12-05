@@ -15,3 +15,13 @@ reward_kwargs:
   # more than 2 of them scores 0.
   exhausted_penalty: 0.2
   max_exhausted_requests: 2
+# RL loop: verl/recipe/methods/method_b.py
+rl_method: method_b
+# leetcode_o2's method_b RL run (t4096_s16_150step).
+rl_params:
+  total_steps: 150
+  train_batch_size: 32
+  val_batch_size: 128
+  n_samples: 16
+  max_response_length: 6144
+  think_budget: 4096

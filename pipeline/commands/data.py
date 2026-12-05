@@ -131,7 +131,7 @@ def create_partitions(
     return written
 
 
-def _prompts_filename(split: str, method, force_json: bool) -> str:
+def _prompts_filename(split: str, method, force_json: bool, desc: str | None = None) -> str:
     """Filename for one split's prompts.
 
     Prompt files for every method share a single prompts/ directory, so the
@@ -141,7 +141,7 @@ def _prompts_filename(split: str, method, force_json: bool) -> str:
     inspection.
     """
     ext = ".json" if force_json else (".parquet" if split.startswith("rl") else ".json")
-    stem = method.artifact_stem(split) if method is not None else split
+    stem = method.artifact_stem(split, desc) if method is not None else split
     return f"{stem}{ext}"
 
 
@@ -157,6 +157,7 @@ def create_prompts(
     force_json: bool = False,
     data_name: str | None = None,
     compose_k: int | None = None,
+    all_hint_levels: bool = False,
 ) -> Path | dict[str, Path]:
     """
     Create prompts from primitives for a given split (or all splits).
@@ -176,6 +177,10 @@ def create_prompts(
         num_hints: Number of hints to extract from prefix_hints (0-6). If None, no hint injection.
         data_name: Data directory name (default: task_name)
         compose_k: Problems per datapoint for composed methods (e.g. baseline_composed)
+        all_hint_levels: Fixed-hint methods (method_ac, method_a): emit every level
+            0..num_hints per problem on every split, written as
+            `{split}__{method}__all_levels` so the sampled files stay in place
+            (sampling teachers for scripts/build_abstain_sft.py).
 
     Returns:
         Path to created prompts file, or dict of paths if split="all"
@@ -218,6 +223,10 @@ def create_prompts(
         template_variant = getattr(task, "default_template_variant", None)
 
     assistant_prefix = getattr(task, "assistant_prefix", None)
+    # A method that abstains before thinking has no prefix: its first token is the decision.
+    if method is not None and method.abstain == "before_think":
+        include_assistant_prefix, assistant_prefix = False, ""
+    desc = "all_levels" if all_hint_levels else None
 
     # Handle "all" splits
     if split_name == "all":
@@ -228,7 +237,7 @@ def create_prompts(
         splits = task.supported_splits()
         results = {}
         for split in splits:
-            output_path = output_dir / _prompts_filename(split, method, force_json)
+            output_path = output_dir / _prompts_filename(split, method, force_json, desc)
             results[split] = _create_prompts_single(
                 task=task,
                 task_name=task_name,
@@ -242,11 +251,12 @@ def create_prompts(
                 assistant_prefix=assistant_prefix,
                 method=method,
                 num_hints=num_hints,
+        all_hint_levels=all_hint_levels,
             )
         return results
 
     # Single split
-    output_path = output_dir / _prompts_filename(split_name, method, force_json)
+    output_path = output_dir / _prompts_filename(split_name, method, force_json, desc)
     return _create_prompts_single(
         task=task,
         task_name=task_name,
@@ -260,6 +270,7 @@ def create_prompts(
         assistant_prefix=assistant_prefix,
         method=method,
         num_hints=num_hints,
+        all_hint_levels=all_hint_levels,
     )
 
 
@@ -326,6 +337,7 @@ def _create_prompts_single(
     method: "Method | None" = None,
     num_hints: int | None = None,
     data_name: str | None = None,
+    all_hint_levels: bool = False,
 ) -> Path:
     """Apply a method's template to one materialized partition."""
     data_name = resolve_data_name(task_name, data_name)
@@ -355,21 +367,26 @@ def _create_prompts_single(
 
     # Determine format from output path
     fmt = "parquet" if str(output_path).endswith(".parquet") else "json"
-    uses_fixed_hint_levels = (
-        method is not None and method.name in {"method_ac", "method_a", "method_e", "method_f"}
-    )
+    uses_fixed_hint_levels = method is not None and method.fixed_hint_levels
+    # Self-abstention trains on whole hint chains: every level of a problem, kept
+    # together in a batch (data.group_size), so every problem needs every level.
+    whole_chains = method is not None and method.abstain is not None
     if uses_fixed_hint_levels and num_hints is None:
         raise ValueError(f"{method.name} requires --num-hints")
     if uses_fixed_hint_levels and num_hints is not None and num_hints < 0:
         raise ValueError(f"num_hints must be non-negative, got {num_hints}")
     if uses_fixed_hint_levels and num_hints == 0:
         raise ValueError(f"{method.name} requires --num-hints to be greater than 0")
+    if all_hint_levels and not uses_fixed_hint_levels:
+        raise ValueError("all_hint_levels applies only to fixed-hint-level methods")
 
     is_parquet = fmt == "parquet"
 
     # E/F cover every hint level on every split; A/AC sample SFT levels.
     uses_all_hint_levels = (
         (method is not None and method.name in {"method_e", "method_f"})
+        or whole_chains
+        or all_hint_levels
         or split_name == "eval"
         or "rl_" in split_name
     )
@@ -419,11 +436,15 @@ def _create_prompts_single(
         print(f"Creating {split_name} prompts for {len(primitives)} primitives (template: {template_path})...")
 
     records = []
+    short_chains = 0
     for primitive in primitives:
         hints_list = None
         hint_levels = [None]
         if num_hints is not None:
             hints_list = task.get_hints(primitive)
+            if whole_chains and len(hints_list) < num_hints:
+                short_chains += 1
+                continue
             if uses_fixed_hint_levels:
                 max_hint_level = min(num_hints, len(hints_list))
                 if uses_all_hint_levels:
@@ -514,6 +535,10 @@ def _create_prompts_single(
                 record["hint_level"] = hint_level
             records.append(record)
 
+    if short_chains:
+        print(f"  Skipped {short_chains} problems with fewer than {num_hints} hints "
+              f"({method.name} needs all {num_hints + 1} levels per problem)")
+
     # Print reminder for verl config
     if is_parquet and assistant_prefix:
         print(f"  Note: Set verl config data.runtime_assistant_prefix=\"{assistant_prefix}\"")
@@ -594,8 +619,11 @@ def _create_composed_prompts_single(
     into disjoint groups of K (sampling without replacement); the remainder of
     N mod K problems is dropped. ground_truth holds each subpart's own base
     ground truth, so grading reuses the base task's checker per subpart.
-    method_ac_composed expands each fixed group into every subset of subparts
-    whose full solutions are provided in the prompt, including the empty set.
+    Fixed-hint methods (method_ac/e/f_composed) expand each fixed group into every
+    subset of subparts whose full solutions are provided in the prompt, including
+    the empty set. Self-abstention methods use one chain per group instead:
+    hint level L provides subparts 1..L, so a group's K + 1 rows are the whole
+    chain the abstention trainers compare levels across.
     """
     from pipeline.core.composed import (
         build_composed_fields,
@@ -620,16 +648,17 @@ def _create_composed_prompts_single(
     subproblem_template = load_subproblem_template(task_name, method.template_variant)
     template = method.load_template(task_name, split_name.split("_")[0])
     system_message = getattr(task, "system_message", None)
-    fixed_hints = method.name == "method_ac_composed"
+    fixed_hints = method.fixed_hint_levels
 
     records = []
     for group_index, group in enumerate(groups):
-        subsets = (
-            itertools.chain.from_iterable(
-                itertools.combinations(range(1, k + 1), n) for n in range(k + 1)
-            )
-            if fixed_hints else [()]
-        )
+        if method.abstain is not None:
+            subsets = [tuple(range(1, n + 1)) for n in range(k + 1)]
+        elif fixed_hints:
+            subsets = itertools.chain.from_iterable(
+                itertools.combinations(range(1, k + 1), n) for n in range(k + 1))
+        else:
+            subsets = [()]
         solutions = [composed_solution_hint(p, task_name) for p in group] if fixed_hints else []
         for subset in subsets:
             record_index = len(records)
@@ -737,7 +766,7 @@ def stitch_composed_sft(
     Targets are re-graded, so every kept record is correct by construction.
 
     Only methods without subpart requests: a stitched trace never asks for a hint.
-    For method_ac_composed, hinted subparts acknowledge the prompt's expert
+    For fixed-hint methods (e.g. method_ac_composed), hinted subparts acknowledge the prompt's expert
     solutions instead of repeating unaided reasoning. Unhinted subparts use
     baseline reasoning. `rounds` must be 1; `seed` is retained for compatibility
     but does not change the existing prompt datapoints.
@@ -755,7 +784,7 @@ def stitch_composed_sft(
         raise ValueError(f"stitch_composed_sft needs a composed method without subpart requests, got {method_name}")
     if rounds != 1:
         raise ValueError(f"{method.name} uses fixed prompt datapoints and requires --rounds 1")
-    fixed_hints = method.name == "method_ac_composed"
+    fixed_hints = method.fixed_hint_levels
     task = get_task(task_name)
     prompts_path = method.formatted_path(data_name, split_name)
     try:
@@ -857,6 +886,35 @@ def _source_primitives(data_name: str) -> dict[int, dict]:
     return {p["index"]: p for p in load_json(path)} if json_exists(path) else {}
 
 
+def _composed_predictor_fields(task_name: str, method: "Method", primitives: dict, ground_truth: dict) -> dict | None:
+    """Template fields of a composed predictor prompt (None for single-problem predictors).
+
+    The solver's datapoint names its subproblems by source index; they are rendered
+    with the predictor's subproblem.txt, like the solver's own composed prompt.
+    """
+    if not method.composed:
+        return None
+    from pipeline.core.composed import build_composed_fields, load_subproblem_template
+
+    indices = ground_truth.get("source_indices")
+    if not indices or any(i not in primitives for i in indices):
+        raise ValueError(f"{method.name} needs composed solver results whose ground_truth.source_indices "
+                         f"are problems of this dataset (got {indices!r})")
+    return build_composed_fields([primitives[i] for i in indices],
+                                 load_subproblem_template(task_name, method.template_variant))
+
+
+def _render_predictor_prompt(task, method: "Method", fields: dict | None, primitive: dict, template: str,
+                             include_assistant_prefix: bool):
+    """A predictor prompt: the task's own formatting, or the composed fields (problems last)."""
+    if fields is None:
+        return task.format_prompt(primitive, template, include_assistant_prefix=include_assistant_prefix)
+    from pipeline.core.composed import render_fields
+
+    return _composed_messages(getattr(task, "system_message", None), render_fields(template, fields),
+                              getattr(task, "assistant_prefix", None) if include_assistant_prefix else None)
+
+
 def _create_verification_data_method_c(
     task_name: str,
     generations_path: Path,
@@ -865,6 +923,8 @@ def _create_verification_data_method_c(
     run_id: str | None = None,
     split: str = "train",
     data_name: str | None = None,
+    method_name: str = "method_c",
+    compose_k: int | None = None,
 ) -> Path:
     """Build verifier prompts for method_c from single representative solves.
 
@@ -897,7 +957,8 @@ def _create_verification_data_method_c(
     if split not in ("train", "val"):
         raise ValueError(f"split must be 'train' or 'val', got {split!r}")
 
-    method = Method.load("method_c", task_name)
+    method = Method.load(method_name, task_name)
+    method.set_compose_k(compose_k)
     output_path_sft = method.formatted_path(data_name, f"sft_{split}", desc=run_id)
     output_path_rl = method.formatted_path(data_name, f"rl_{split}", desc=run_id)
 
@@ -948,7 +1009,18 @@ def _create_verification_data_method_c(
 
         primitive = primitives.get(source.get("source_index", index), ground_truth)
         rendered_template = template.replace("{solution}", generation_text)
-        prompt = task.format_prompt(primitive, rendered_template, include_assistant_prefix=True)
+        fields = _composed_predictor_fields(task_name, method, primitives, ground_truth)
+        prompt = _render_predictor_prompt(task, method, fields, primitive, rendered_template, True)
+        if fields is not None:
+            # verl substitutes in key order: the problem text goes last, after the solution.
+            subproblems = fields.pop("subproblems")
+            rl_primitive = {**fields, "solution": generation_text, "subproblems": subproblems}
+        else:
+            rl_primitive = {
+                **(task.enrich_primitive_for_rl(primitive) if hasattr(task, "enrich_primitive_for_rl")
+                   else {"problem": primitive.get("problem")}),
+                "solution": generation_text,
+            }
 
         if pos in sft_positions:
             sft_records.append({
@@ -963,11 +1035,7 @@ def _create_verification_data_method_c(
             rl_records.append({
                 "index": index,
                 "run_id": run_id,
-                "primitive": {
-                    **(task.enrich_primitive_for_rl(primitive) if hasattr(task, "enrich_primitive_for_rl")
-                       else {"problem": primitive.get("problem")}),
-                    "solution": generation_text,
-                },
+                "primitive": rl_primitive,
                 "ground_truth": record_ground_truth,
                 "variant": source.get("variant", "unknown"),
                 "split": f"rl_{split}",
@@ -998,6 +1066,7 @@ def _create_verification_data_method_a(
     source_prompts_path: Path | None = None,
     source_template: str | None = None,
     data_name: str | None = None,
+    compose_k: int | None = None,
 ) -> Path:
     """Build one predictor SFT example per solver rollout.
 
@@ -1010,6 +1079,7 @@ def _create_verification_data_method_a(
         raise ValueError(f"num_samples must be positive, got {num_samples}")
     task = get_task(task_name)
     method = Method.load(method_name, task_name)
+    method.set_compose_k(compose_k)
     template = method.load_template(task_name, "sft")
     generations = load_json(generations_path)
     # `evaluate --num-samples N` (the --run-solver path) writes a results dict
@@ -1089,11 +1159,9 @@ def _create_verification_data_method_a(
             raise ValueError(f"Index {index}: missing ground_truth")
 
         rendered_template = template.replace("{hint_sequence}", hint_sequence)
-        prompt = task.format_prompt(
-            primitives.get(source.get("source_index", index), ground_truth),
-            rendered_template,
-            include_assistant_prefix=False,
-        )
+        prompt = _render_predictor_prompt(
+            task, method, _composed_predictor_fields(task_name, method, primitives, ground_truth),
+            primitives.get(source.get("source_index", index), ground_truth), rendered_template, False)
         for sample_index, sample in enumerate(raw_samples):
             label = int(sample["correct"])
             positives += label
@@ -1152,6 +1220,7 @@ def create_verification_data(
     solver_gpu_memory_utilization: float = 0.9,
     solver_use_async: bool = False,
     solver_seed: int = 42,
+    compose_k: int | None = None,
 ) -> Path:
     """Convert solver rollouts into binary predictor data.
 
@@ -1168,7 +1237,14 @@ def create_verification_data(
     correctness rather than collapsing to one representative sample, which is
     exactly the per-sample signal Method A's labels are built from. Each
     output record retains its solver sample so the label stays auditable.
+
+    Composed predictors (method_a_composed / method_c_composed, with `compose_k`)
+    read a composed solver's results (solver_method_name=method_ac_composed): each
+    label is whether every subpart was solved.
     """
+    base_method = method_name.removesuffix("_composed")
+    if method_name.endswith("_composed") != (compose_k is not None):
+        raise ValueError("--compose-k goes with a composed predictor (method_a_composed / method_c_composed)")
     if run_solver:
         if generations_path is not None:
             raise ValueError(
@@ -1181,6 +1257,7 @@ def create_verification_data(
         resolved_data_name = resolve_data_name(task_name, data_name)
         resolved_models_name = resolve_models_name(resolved_data_name, models_name)
         solver_method = Method.load(solver_method_name, task_name)
+        solver_method.set_compose_k(compose_k if solver_method.composed else None)
         if solver_output_path is None:
             solver_output_path = resolve_eval_output_path(
                 solver_method, "rl", resolved_models_name, solver_run_id,
@@ -1219,12 +1296,13 @@ def create_verification_data(
                 seed=solver_seed,
                 data_name=data_name,
                 models_name=models_name,
+                compose_k=compose_k if solver_method.composed else None,
             )
             print(f"Solver eval written to {generations_path}; building verifier data...")
     elif generations_path is None:
         raise ValueError("--generations is required unless --run-solver is set")
 
-    if method_name == "method_c":
+    if base_method == "method_c":
         return _create_verification_data_method_c(
             task_name=task_name,
             generations_path=generations_path,
@@ -1233,8 +1311,10 @@ def create_verification_data(
             run_id=run_id,
             split=split,
             data_name=data_name,
+            method_name=method_name,
+            compose_k=compose_k,
         )
-    elif method_name == "method_a":
+    elif base_method == "method_a":
         return _create_verification_data_method_a(
             task_name=task_name,
             generations_path=generations_path,
@@ -1247,6 +1327,7 @@ def create_verification_data(
             ),
             source_template=solver_method.load_template(task_name, "rl") if run_solver else None,
             data_name=data_name,
+            compose_k=compose_k,
         )
     else:
         raise ValueError(f"Unsupported method_name: {method_name!r}")
