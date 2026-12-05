@@ -20,6 +20,9 @@
 #                            overwrite baseline_rl-seeded runs)
 #   sft_base_data=NAME       data namespace of the baseline RL model train_sft starts from
 #                            (default: math_o3 for math, sql_2 for sql, else <data_name>)
+#   run_id=ID               exact run directory name for training/evaluation
+#                            (default: <model_short_name>[_from_base]); evaluate loads
+#                            models/<data_name>/method_ac_rl/<run_id>/model, not <hf_base_model>
 
 set -euo pipefail
 
@@ -29,6 +32,7 @@ GPUS=1
 NUM_HINTS=5
 SFT_BASE_DATA=""
 SFT_FROM="baseline_rl"
+RUN_ID_OVERRIDE=""
 POSITIONAL=()
 for arg in "$@"; do
   case "${arg}" in
@@ -38,6 +42,7 @@ for arg in "$@"; do
     num_hints=*) NUM_HINTS="${arg#*=}" ;;
     sft_base_data=*) SFT_BASE_DATA="${arg#*=}" ;;
     sft_from=*) SFT_FROM="${arg#*=}" ;;
+    run_id=*) RUN_ID_OVERRIDE="${arg#*=}" ;;
     *=*) echo "Unknown option: ${arg}" >&2; exit 1 ;;
     *) POSITIONAL+=("${arg}") ;;
   esac
@@ -101,6 +106,10 @@ case "${SFT_FROM}" in
   base) SFT_BASE_MODEL="${HF_MODEL}"; RUN_ID="${MODEL}_from_base" ;;
   *) echo "Unknown sft_from: ${SFT_FROM} (expected: baseline_rl, base)" >&2; exit 1 ;;
 esac
+
+if [[ -n "${RUN_ID_OVERRIDE}" ]]; then
+  RUN_ID="${RUN_ID_OVERRIDE}"
+fi
 
 echo "=== ${METHOD} pipeline: ${PIPELINE} | task=${TASK} data=${DATA_NAME} model=${MODEL} (${HF_MODEL})"
 
