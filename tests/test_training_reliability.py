@@ -39,7 +39,7 @@ class TrainingReliabilityTests(unittest.TestCase):
                 ):
                     train_rl(
                         "countdown",
-                        method_name="baseline",
+                        method_name="no_hint_reference",
                         run_id="test",
                         base_model=model,
                         train_prompts_path=prompts,

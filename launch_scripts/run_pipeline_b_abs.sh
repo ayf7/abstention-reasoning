@@ -1,11 +1,11 @@
 #!/bin/bash
 # Full method_b_abs (mid-thought abstention) pipeline:
 #   create_prompts -> sft_generate -> train_sft -> train_rl -> evaluate
-# SFT starts from baseline_rl. Teacher attempts at every hint level are
+# SFT starts from no_hint_reference_rl. Teacher attempts at every hint level are
 # labelled by scripts/build_abstain_sft.py, including failed traces cut at <abstain>.
 #
 # Usage: bash run_pipeline_b_abs.sh <task> <model_short_name> <hf_base_model> <data_name> [key=value ...]
-# Launcher's positional arguments 5..9 are unused. Unlike method_b, this method
+# Launcher's positional arguments 5..9 are unused. Unlike sys_2_continue, this method
 # uses its registered hint-budget/cost defaults, not quadratic alpha/base penalties.
 #
 # key=value options:
@@ -14,13 +14,14 @@
 #                            sql: Qwen/Qwen3-32B)
 #   gpus=N                  data-parallel size for generation/evaluation (default: 1)
 #   num_hints=N             hint levels above the no-hint level (default: 5)
-#   sft_base_data=NAME       baseline RL namespace (default: math_o3 for math,
+#   sft_base_data=NAME       no_hint_reference RL namespace (default: math_o3 for math,
 #                            sql_2 for sql, otherwise <data_name>)
 #   run_id=ID               SFT/input run ID (default: <model_short_name>).
 #                            For evaluate-only, the exact existing RL folder name.
 # New RL runs use MM_DD-method_b_abs-<run_id>; evaluation follows that dated run.
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 
 PIPELINE="train_rl"
 GEN_MODEL=""
@@ -95,7 +96,7 @@ if wants create_prompts; then
   python -m pipeline create_prompts --task "${TASK}" --method "${METHOD}" --split all \
     --num-hints "${NUM_HINTS}" --data-name "${DATA_NAME}"
   for SPLIT in sft_train sft_val; do
-    python -m pipeline create_prompts --task "${TASK}" --method method_ac --split "${SPLIT}" \
+    python -m pipeline create_prompts --task "${TASK}" --method hint_reference --split "${SPLIT}" \
       --num-hints "${NUM_HINTS}" --all-hint-levels --data-name "${DATA_NAME}"
   done
 fi
@@ -103,9 +104,9 @@ fi
 if wants sft_generate; then
   for SPLIT in sft_train sft_val; do
     ATTEMPTS="data/${DATA_NAME}/.scratch/${SPLIT}__${METHOD}__teacher.json"
-    python -m pipeline generate --task "${TASK}" --method method_ac --async \
+    python -m pipeline generate --task "${TASK}" --method hint_reference --async \
       --model "${GEN_MODEL}" --split "${SPLIT}" \
-      --prompts "${PROMPTS_DIR}/${SPLIT}__method_ac__all_levels.json" \
+      --prompts "$(method_artifact_path "${PROMPTS_DIR}" "${SPLIT}" hint_reference all_levels .json)" \
       --output "${ATTEMPTS}" --num-samples 8 --sample-strategy all \
       --data-parallel-size "${GPUS}" --data-name "${DATA_NAME}"
     python -m scripts.build_abstain_sft "${ATTEMPTS}" "${PROMPTS_DIR}" "${DS_DIR}" \
@@ -116,7 +117,7 @@ fi
 if wants train_sft; then
   python -m pipeline train_sft \
     --task "${TASK}" --method "${METHOD}" --run-id "${RUN_ID}" \
-    --base-model "models/${BASE_MODEL_DATA_NAME}/baseline_rl/${RUN_ID}/model" \
+    --base-model "$(method_model_path "${BASE_MODEL_DATA_NAME}" no_hint_reference rl "${RUN_ID}")" \
     --data-name "${DATA_NAME}" \
     --dataset "${DS_DIR}/sft_train__${METHOD}.json" \
     --eval-dataset "${DS_DIR}/sft_val__${METHOD}.json" \

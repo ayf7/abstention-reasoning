@@ -7,6 +7,8 @@ and torch, which the launcher should not need just to build a command line.
 import ast
 from pathlib import Path
 
+from pipeline.core.method_names import canonical_rl_method_name
+
 METHODS_ROOT = Path(__file__).resolve().parents[2] / "verl" / "recipe" / "methods"
 
 # train_rl arguments that, when given, override the RL method parameter of the same meaning.
@@ -19,6 +21,7 @@ CLI_PARAMS = {"train_batch_size": "train_batch_size", "val_batch_size": "val_bat
 def rl_method_params(name: str) -> dict:
     """{parameter: default} of registered RL method `name` (defaults that are not
     literals map to None). Raises if no file registers it."""
+    name = canonical_rl_method_name(name, warn=False)
     for path in sorted(METHODS_ROOT.glob("*.py")):
         tree = ast.parse(path.read_text(), filename=str(path))
         for node in tree.body:

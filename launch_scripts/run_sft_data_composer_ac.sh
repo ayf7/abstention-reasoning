@@ -1,8 +1,9 @@
 #!/bin/bash
-# Fixed-prompt method_ac_composed SFT data from existing unaided baseline traces.
+# Fixed-prompt method_ac_composed SFT data from existing unaided no_hint_reference traces.
 # Usage: bash launch_scripts/run_sft_data_composer_ac.sh <task> [compose_k] [data_name]
 # Defaults: K=2; data_name=countdown or math_o3.
-# BASELINE_SFT_DIR overrides the directory containing sft_{train,val}__baseline.json.
+# BASELINE_SFT_DIR overrides the directory containing sft_{train,val}__no_hint_reference.json
+# (or the pre-rename sft_{train,val}__baseline.json).
 
 set -euo pipefail
 
@@ -17,11 +18,22 @@ DATA_NAME="${3:-${DEFAULT_DATA_NAME}}"
 METHOD="method_ac_composed"
 BASELINE_SFT_DIR="${BASELINE_SFT_DIR:-data/${DATA_NAME}/sft_datasets}"
 
+# source_traces SPLIT: the canonical no_hint_reference traces (single file or shards),
+# else the legacy baseline ones; empty when neither exists.
+source_traces() {
+  local name
+  for name in no_hint_reference baseline; do
+    if [[ -f "${BASELINE_SFT_DIR}/$1__${name}.json" ]] ||
+       compgen -G "${BASELINE_SFT_DIR}/$1__${name}.shard*.json" > /dev/null; then
+      echo "${BASELINE_SFT_DIR}/$1__${name}.json"
+      return
+    fi
+  done
+}
+
 for SPLIT in sft_train sft_val; do
-  SOURCE="${BASELINE_SFT_DIR}/${SPLIT}__baseline.json"
-  if [[ ! -f "${SOURCE}" ]] &&
-     ! compgen -G "${BASELINE_SFT_DIR}/${SPLIT}__baseline.shard*.json" > /dev/null; then
-    echo "Baseline source traces not found: ${SOURCE}" >&2
+  if [[ -z "$(source_traces "${SPLIT}")" ]]; then
+    echo "no_hint_reference source traces not found: ${BASELINE_SFT_DIR}/${SPLIT}__no_hint_reference.json" >&2
     exit 1
   fi
 done
@@ -35,5 +47,5 @@ for SPLIT in sft_train sft_val; do
   fi
   python -m pipeline stitch_composed_sft --task "${TASK}" --method "${METHOD}" \
     --compose-k "${COMPOSE_K}" --split "${SPLIT}" \
-    --source "${BASELINE_SFT_DIR}/${SPLIT}__baseline.json" --data-name "${DATA_NAME}"
+    --source "$(source_traces "${SPLIT}")" --data-name "${DATA_NAME}"
 done

@@ -3,5 +3,5 @@ composed: true
 reward_function: compute_score
 reward_kwargs:
   compose_aggregate: min
-# RL loop: verl/recipe/methods/method_ac.py
-rl_method: method_ac
+# RL loop: verl/recipe/methods/hint_reference.py
+rl_method: hint_reference

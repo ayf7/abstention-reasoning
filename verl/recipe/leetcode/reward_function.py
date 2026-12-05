@@ -13,7 +13,7 @@ forced_penalty from whatever it scored (so a forced failure can go negative).
 method_c's verifier rows carry a 0/1 label instead of tests: 1.0 for the
 right label, format_score for the wrong one, 0.0 for no label.
 
-method_b (compute_score_hint) asks for hints inline: a response that breaks the
+sys_2_continue (compute_score_hint) asks for hints inline: a response that breaks the
 nested request grammar scores 0.0, a pass loses hint_penalty per hint used,
 and every request made after the hints ran out costs exhausted_penalty (more
 than max_exhausted_requests of them scores 0.0), as in the math recipe.

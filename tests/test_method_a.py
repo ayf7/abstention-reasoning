@@ -199,7 +199,7 @@ class MethodALaunchTests(unittest.TestCase):
         self.env.update(PATH=f"{bin_dir}:{os.environ['PATH']}", COMMAND_LOG=str(self.log))
 
     def make_solver(self, run_id="qwen2.5-3b"):
-        model = self.root / "models/countdown/method_ac_rl" / run_id / "model"
+        model = self.root / "models/countdown/hint_reference_rl" / run_id / "model"
         model.mkdir(parents=True)
         (model / "config.json").write_text("{}")
 
@@ -214,7 +214,7 @@ class MethodALaunchTests(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
     def test_runner_generates_both_held_out_splits_then_trains_from_selected_ac(self):
-        run_id = "11_10-method_ac-qwen2.5-3b"
+        run_id = "11_10-hint_reference-qwen2.5-3b"
         self.make_solver(run_id)
         result = self.run_runner(AC_RUN_ID=run_id)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -242,13 +242,14 @@ class MethodALaunchTests(unittest.TestCase):
                              Path(f"data/countdown/sft_datasets/sft_{split}__method_a__{run_id}.json"))
         train.assert_called_once()
         self.assertEqual(train.call_args.kwargs["base_model"],
-                         f"models/countdown/method_ac_rl/{run_id}/model")
+                         f"models/countdown/hint_reference_rl/{run_id}/model")
         self.assertEqual(train.call_args.kwargs["run_id"], run_id)
         self.assertTrue(train.call_args.kwargs["completion_only_loss"])
         self.assertEqual(train.call_args.kwargs["dataset_path"], data.call_args_list[0].kwargs["output_path"])
         self.assertEqual(train.call_args.kwargs["eval_dataset_path"], data.call_args_list[1].kwargs["output_path"])
 
     def test_runner_accepts_sharded_prompts_without_regenerating_them(self):
+        # Pre-rename (method_ac) prompt shards count as existing hint_reference prompts.
         self.make_solver()
         prompts = self.root / "data/countdown/problems_with_format"
         prompts.mkdir(parents=True)
@@ -262,7 +263,7 @@ class MethodALaunchTests(unittest.TestCase):
     def test_runner_fails_before_generation_when_ac_model_is_missing(self):
         result = self.run_runner()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Trained Method AC model not found", result.stderr)
+        self.assertIn("Trained hint_reference model not found", result.stderr)
         self.assertEqual(self.commands(), [])
 
     def test_runner_does_not_train_after_generation_failure(self):
@@ -292,12 +293,14 @@ class MethodALaunchTests(unittest.TestCase):
     def test_local_runner_isolates_models_on_separate_gpus(self):
         scripts = self.root / "launch_scripts"
         scripts.mkdir()
-        for name in ("run_train_a.sh", "run_train_a_local.sh"):
+        for name in ("run_train_a.sh", "run_train_a_local.sh", "lib/method_paths.sh"):
+            (scripts / name).parent.mkdir(exist_ok=True)
             (scripts / name).write_text((REPO / "launch_scripts" / name).read_text())
         prompts = self.root / "data/math_o3/problems_with_format"
         prompts.mkdir(parents=True)
         for split in ("train", "val"):
             (prompts / f"rl_ver_{split}__method_ac.parquet").touch()
+        # The runner's default AC runs predate the rename and live under method_ac_rl/.
         for model in ("qwen2.5-3b", "qwen3-4b"):
             path = self.root / f"models/math_o3/method_ac_rl/11_10-method_ac-{model}/model"
             path.mkdir(parents=True)

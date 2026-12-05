@@ -1,4 +1,4 @@
-template_variant: method_b
+template_variant: sys_2_continue
 reward_function: compute_score_hint
 multi_turn: true
 max_turns: 6
@@ -22,5 +22,5 @@ reward_kwargs:
   # hint_penalty is; more than 2 of them scores 0.
   exhausted_penalty: 0.2
   max_exhausted_requests: 2
-# RL loop: verl/recipe/methods/method_b.py
-rl_method: method_b
+# RL loop: verl/recipe/methods/sys_2_continue.py
+rl_method: sys_2_continue

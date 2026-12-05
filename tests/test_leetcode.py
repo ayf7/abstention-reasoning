@@ -54,30 +54,30 @@ class LeetCodeDataTests(unittest.TestCase):
         row = problem()
         for split in ("eval", "rl_val"):
             save_json(self.root / "leetcode/problems" / f"{split}.json", [row])
-            for method_name in ("baseline_o2", "method_ac", "method_b"):
+            for method_name in ("baseline_o2", "hint_reference", "sys_2_continue"):
                 with self.subTest(split=split, method=method_name):
                     method = Method.load(method_name, "leetcode")
                     output = create_prompts(
                         "leetcode", method_name, split_name=split,
-                        num_hints=3 if method_name == "method_ac" else None,
+                        num_hints=3 if method_name == "hint_reference" else None,
                     )
                     records = load_prompts(
                         output, template=method.load_template("leetcode", "rl"),
                         system_message=get_task("leetcode").system_message,
                     )
-                    self.assertEqual(len(records), 4 if method_name == "method_ac" else 1)
+                    self.assertEqual(len(records), 4 if method_name == "hint_reference" else 1)
                     for record in records:
                         content = record["prompt"][1]["content"]
                         self.assertIn(row["problem"], content)
                         self.assertIn("Solution", content)
                         self.assertNotIn("{interface}", content)
                         self.assertNotIn("{runtime}", content)
-                    if method_name == "method_ac":
+                    if method_name == "hint_reference":
                         self.assertEqual([r["hint_level"] for r in records], [0, 1, 2, 3])
                         content = records[2]["prompt"][1]["content"]
                         self.assertIn("Use addition.", content)
                         self.assertIn("return n + 1", content)
-                    if method_name == "method_b":
+                    if method_name == "sys_2_continue":
                         self.assertEqual(len(records[0]["ground_truth"]["hint_exprs"]), 3)
 
     def test_predictor_data_uses_original_problem_for_both_a_and_c(self):
@@ -203,7 +203,7 @@ class LeetCodeIntegrationTests(unittest.TestCase):
                      patch.object(LeetCodeTask, "check_correctness_batch", return_value=checks) as batch:
                     generator.return_value.generate_batched.return_value = generations
                     output = evaluate(
-                        "leetcode", "test-model", method_name="baseline", prompts_path=prompts,
+                        "leetcode", "test-model", method_name="no_hint_reference", prompts_path=prompts,
                         output_path=root / f"eval{n}.json", num_samples=n,
                     )
                 batch.assert_called_once()
@@ -238,7 +238,7 @@ class LeetCodeIntegrationTests(unittest.TestCase):
                  patch("subprocess.run", side_effect=LaunchCaptured) as launch, \
                  self.assertRaises(LaunchCaptured):
                 train_rl(
-                    "leetcode", method_name="method_b", run_id="test", base_model=str(root / "base"),
+                    "leetcode", method_name="sys_2_continue", run_id="test", base_model=str(root / "base"),
                     train_prompts_path=prompts, val_prompts_path=prompts, output_path=root / "output",
                     n_gpus_per_node=1, wandb=False,
                 )

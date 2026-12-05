@@ -1,5 +1,6 @@
 #!/bin/bash
-# SFT + RL for method_ac_composed, initialized from the latest dated baseline_rl run.
+# SFT + RL for method_ac_composed, initialized from the latest dated no_hint_reference_rl run
+# (runs from before the rename: baseline_rl/MM_DD-baseline-<model>).
 # Usage: bash launch_scripts/run_train_composer_ac.sh <task> <model_short_name> <hf_base_model> <data_name> [success_update_backbone] [compose_k] [alpha] [base] [sft_data_desc]
 # Arguments 3, 5, 7, 8 and 9 are unused; SFT uses the stitched datasets.
 # Set SFT_MODEL=<path> to skip SFT and start RL from an existing checkpoint.
@@ -30,18 +31,22 @@ if [[ "${MODEL,,}" == *qwen3* ]]; then
 fi
 
 if [[ -z "${SFT_MODEL:-}" ]]; then
-  # Dated run names use MM_DD-baseline-<model>; glob order follows the date.
+  # Dated run names use MM_DD-<method>-<model>; the latest date wins across the
+  # canonical and pre-rename (baseline) namespaces.
   export LC_ALL=C
   shopt -s nullglob
-  BASELINE_MODELS=(models/"${DATA_NAME}"/baseline_rl/[0-1][0-9]_[0-3][0-9]-baseline-"${MODEL}"/model)
+  BASELINE_MODELS=(
+    models/"${DATA_NAME}"/no_hint_reference_rl/[0-1][0-9]_[0-3][0-9]-no_hint_reference-"${MODEL}"/model
+    models/"${DATA_NAME}"/baseline_rl/[0-1][0-9]_[0-3][0-9]-baseline-"${MODEL}"/model
+  )
   shopt -u nullglob
   if [[ ${#BASELINE_MODELS[@]} -eq 0 ]]; then
-    echo "No dated baseline_rl checkpoint found for ${MODEL} in models/${DATA_NAME}/baseline_rl." >&2
+    echo "No dated no_hint_reference_rl (or legacy baseline_rl) checkpoint found for ${MODEL} in models/${DATA_NAME}." >&2
     exit 1
   fi
-  BASELINE_MODEL="${BASELINE_MODELS[${#BASELINE_MODELS[@]}-1]}"
+  BASELINE_MODEL="$(for m in "${BASELINE_MODELS[@]}"; do d="${m%/model}"; echo "${d##*/} ${m}"; done | sort | tail -n 1 | cut -d' ' -f2)"
   if [[ ! -f "${BASELINE_MODEL}/config.json" ]]; then
-    echo "Latest baseline RL checkpoint not found: ${BASELINE_MODEL}" >&2
+    echo "Latest no_hint_reference RL checkpoint not found: ${BASELINE_MODEL}" >&2
     exit 1
   fi
   echo "Initializing SFT from ${BASELINE_MODEL}"

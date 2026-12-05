@@ -1,6 +1,6 @@
 #!/bin/bash
 # Generic evaluation runner for one (task, model) combo, evaluating the
-# baseline method's RL model.
+# no_hint_reference method's RL model.
 #
 # Usage: bash run_eval.sh <task> <model_short_name> <data_name> [gpus] [alpha] [base]
 #   e.g. bash run_eval.sh sql qwen2.5-1.5b sql_partial_sols 1 0.5 0.05
@@ -19,7 +19,7 @@ RUN_ID="${MODEL}_quad-a${ALPHA}_b${BASE}"
 
 python -m pipeline evaluate \
   --task "${TASK}" \
-  --method method_b \
+  --method sys_2_continue \
   --run-id "${RUN_ID}" \
   --data-name "${DATA_NAME}" \
   --model rl \
@@ -30,7 +30,7 @@ python -m pipeline evaluate \
 # for SPLIT in rl_ver_train rl_ver_val; do
 #   python -m pipeline generate_tree \
 #     --task "${TASK}" \
-#     --method baseline \
+#     --method no_hint_reference \
 #     --run-id "${RUN_ID}" \
 #     --data-name "${DATA_NAME}" \
 #     --model rl \

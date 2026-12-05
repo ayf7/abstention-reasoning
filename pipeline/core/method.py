@@ -7,6 +7,9 @@ from typing import Any
 
 import yaml
 
+from pipeline.core.method_names import (HINT_REFERENCE, canonical_method_name,
+                                         legacy_artifact_name)
+
 
 # Repo root, derived from this file's location: <repo>/pipeline/core/method.py.
 # Config, template and artifact lookups used to be relative to the process's
@@ -130,13 +133,17 @@ class Method:
     # RL settings the config file sets itself, by RL method parameter name; a registered
     # method's own default stands for the rest.
     rl_settings: dict[str, Any] = field(default_factory=dict)
+    # Name this method's artifacts carried before the rename (pipeline/core/method_names.py).
+    # Path helpers read an existing legacy artifact when the canonical one does not exist.
+    legacy_name: str | None = None
 
     @property
     def fixed_hint_levels(self) -> bool:
         """Prompts carry a fixed hint level (source_index/hint_level rows) instead of
-        asking for hints: method_a/ac/e/f, and every self-abstention method."""
+        asking for hints: hint_reference, method_a/e/f, and every self-abstention method."""
         base = self.name.removesuffix("_composed")
-        return base in {"method_ac", "method_a", "method_e", "method_f"} or self.abstain is not None
+        # method_ac_composed is hint_reference's composed form and keeps its legacy name.
+        return base in {HINT_REFERENCE, "method_ac", "method_a", "method_e", "method_f"} or self.abstain is not None
 
     @property
     def predictor(self) -> bool:
@@ -179,7 +186,7 @@ class Method:
         Load a method config.
 
         Args:
-            name_or_path: Either a method name (e.g., "baseline", "method_b")
+            name_or_path: Either a method name (e.g., "no_hint_reference", "sys_2_continue")
                           or a path to a YAML config file
             task_name: Task name (used to find config in standard location)
 
@@ -190,7 +197,8 @@ class Method:
             1. If name_or_path is a file path, load directly
             2. Otherwise, look in pipeline/configs/methods/{task}/{name}.yaml
 
-        Either way the method's name is the config file's stem.
+        Either way the method's name is the config file's stem. A legacy method name
+        (e.g. "baseline") resolves to its renamed config; see method_names.py.
         """
         path = Path(name_or_path)
 
@@ -199,6 +207,7 @@ class Method:
             config_path = path
         else:
             # Look in standard location
+            name_or_path = canonical_method_name(name_or_path)
             config_path = CONFIGS_ROOT / task_name / f"{name_or_path}.yaml"
             if not config_path.exists():
                 available = cls.list_methods(task_name)
@@ -239,6 +248,7 @@ class Method:
             rl_params=data.get("rl_params") or {},
             abstain=data.get("abstain"),
             rl_settings={_RL_SETTING_KEYS[k]: data[k] for k in _RL_SETTING_KEYS if k in data},
+            legacy_name=legacy_artifact_name(config_path.stem),
         )
 
     @staticmethod
@@ -276,17 +286,28 @@ class Method:
         """`{split}__{method}`, or `{split}__{method}__{desc}`.
 
         Every field is separated by a double underscore. Method names contain
-        single underscores (`method_b`, `method_ac`), so a single-underscore
-        desc separator would make `sft_train__method_b_generations` ambiguous --
-        method `method_b` with desc `generations`, or a method actually named
-        `method_b_generations`. Hyphens stay legal *inside* a field, which is
+        single underscores (`sys_2_continue`, `hint_reference`), so a single-underscore
+        desc separator would make `sft_train__sys_2_continue_generations` ambiguous --
+        method `sys_2_continue` with desc `generations`, or a method actually named
+        `sys_2_continue_generations`. Hyphens stay legal *inside* a field, which is
         what carries model slugs (`qwen3-4b-base`) and run descs
         (`extend-quad-a0.5`).
         """
-        stem = f"{split}__{self.name}"
+        return self._artifact_stem(self.name, split, desc)
+
+    def _artifact_stem(self, name: str, split: str, desc: str | None) -> str:
+        stem = f"{split}__{name}"
         if self.composed and self.compose_k is not None:
             stem = f"{stem}__k{self.compose_k}"
         return f"{stem}__{desc}" if desc else stem
+
+    def _existing_or_canonical(self, path_for) -> Path:
+        """path_for(self.name), unless only the legacy-named artifact exists."""
+        canonical = path_for(self.name)
+        if self.legacy_name is None or _artifact_exists(canonical):
+            return canonical
+        legacy = path_for(self.legacy_name)
+        return legacy if _artifact_exists(legacy) else canonical
 
     def formatted_dir(self, data_name: str) -> Path:
         """`problems_with_format/` -- a partition with the method's template
@@ -295,7 +316,8 @@ class Method:
 
     def formatted_path(self, data_name: str, split: str, desc: str | None = None) -> Path:
         ext = ".parquet" if split.startswith("rl") else ".json"
-        return self.formatted_dir(data_name) / f"{self.artifact_stem(split, desc)}{ext}"
+        return self._existing_or_canonical(
+            lambda name: self.formatted_dir(data_name) / f"{self._artifact_stem(name, split, desc)}{ext}")
 
     def datasets_dir(self, data_name: str) -> Path:
         """`sft_datasets/` -- generations with correctness labels. SFT-stage only:
@@ -304,12 +326,14 @@ class Method:
         return self.data_dir(data_name) / "sft_datasets"
 
     def dataset_path(self, data_name: str, split: str, desc: str | None = None) -> Path:
-        return self.datasets_dir(data_name) / f"{self.artifact_stem(split, desc)}.json"
+        return self._existing_or_canonical(
+            lambda name: self.datasets_dir(data_name) / f"{self._artifact_stem(name, split, desc)}.json")
 
     def scratch_path(self, data_name: str, split: str, desc: str | None = None) -> Path:
         """Same naming as a dataset, but under .scratch/ -- for intermediates
         that are read back by a later step and never trained on."""
-        return scratch_dir(data_name) / f"{self.artifact_stem(split, desc)}.json"
+        return self._existing_or_canonical(
+            lambda name: scratch_dir(data_name) / f"{self._artifact_stem(name, split, desc)}.json")
 
     # -- models ---------------------------------------------------------------
 
@@ -324,14 +348,17 @@ class Method:
     GROUP_SUFFIX = {"sft": "sft", "rl": "rl", "classifier": "classifier"}
 
     def group_dir(self, models_name: str, stage: str) -> Path:
-        """`models/{method}_{sft,rl}` -- e.g. models/baseline_sft, models/method_b_rl."""
+        """`models/{method}_{sft,rl}` -- e.g. models/no_hint_reference_sft, models/sys_2_continue_rl."""
+        return self._group_dir(self.name, models_name, stage)
+
+    def _group_dir(self, name: str, models_name: str, stage: str) -> Path:
         try:
             suffix = self.GROUP_SUFFIX[stage]
         except KeyError:
             raise ValueError(
                 f"stage must be one of {sorted(self.GROUP_SUFFIX)}, got {stage!r}"
             ) from None
-        return self.models_dir(models_name) / f"{self.name}_{suffix}"
+        return self.models_dir(models_name) / f"{name}_{suffix}"
 
     def run_dir(self, models_name: str, stage: str, run_id: str) -> Path:
         """One training run: `models/{models_name}/{method}_{sft,rl}/{run_id}`.
@@ -340,13 +367,17 @@ class Method:
         derives it from the base checkpoint: the convention (`1.5b`, `4b`,
         `4b-instruct`, `1.5b__extend-quad-a0.5`) is a naming decision, not a
         fact about the model, so a guessed name would only drift from it.
+
+        A run that exists only under the method's legacy group directory (e.g.
+        models/math_o3/baseline_rl/<run_id>) is used in place; new runs go under
+        the canonical group.
         """
         if not run_id:
             raise ValueError(
                 f"--run-id is required: it names the directory under "
                 f"{self.group_dir(models_name, stage).relative_to(MODELS_ROOT.parent)}."
             )
-        return self.group_dir(models_name, stage) / run_id
+        return self._existing_or_canonical(lambda name: self._group_dir(name, models_name, stage) / run_id)
 
     def _ensure_run_dir(self, run_dir: Path, models_name: str) -> Path:
         """Create a run directory, or resolve it to external storage.
@@ -434,6 +465,12 @@ class Method:
         the model identity, so the filename only has to say which split and
         under what deviation from the default settings."""
         return self.evals_dir(models_name, stage, run_id) / f"{split}{suffix}.json"
+
+
+def _artifact_exists(path: Path) -> bool:
+    """A file, directory or symlink at path, or shards written in its place (pipeline/core/io.py)."""
+    return (path.exists() or path.is_symlink()
+            or any(path.parent.glob(f"{path.stem}.shard*{path.suffix}")))
 
 
 def scratch_dir(data_name: str) -> Path:

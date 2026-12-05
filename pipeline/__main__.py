@@ -26,12 +26,12 @@ Examples:
 
     # Full workflow with --method (auto-derived paths)
     python -m pipeline create_primitives --task countdown --num-puzzles 5000
-    python -m pipeline create_prompts --task countdown --method baseline
-    python -m pipeline generate --task countdown --method baseline --model Qwen/Qwen3-14B
-    python -m pipeline train_sft --task countdown --method baseline --base-model Qwen/Qwen2.5-3B --run-id 3b
-    python -m pipeline train_rl --task countdown --method baseline --run-id 3b
-    python -m pipeline evaluate --task countdown --method baseline --model sft --run-id 3b
-    python -m pipeline evaluate --task countdown --method baseline --model rl --run-id 3b
+    python -m pipeline create_prompts --task countdown --method no_hint_reference
+    python -m pipeline generate --task countdown --method no_hint_reference --model Qwen/Qwen3-14B
+    python -m pipeline train_sft --task countdown --method no_hint_reference --base-model Qwen/Qwen2.5-3B --run-id 3b
+    python -m pipeline train_rl --task countdown --method no_hint_reference --run-id 3b
+    python -m pipeline evaluate --task countdown --method no_hint_reference --model sft --run-id 3b
+    python -m pipeline evaluate --task countdown --method no_hint_reference --model rl --run-id 3b
 
     # Artifacts are organized by stage, not by method: prompts, datasets and
     # models each share one directory per task, and a method's files are told
@@ -618,11 +618,11 @@ def main():
     p.add_argument("--no-assistant-prefix", action="store_true", help="Don't include assistant prefix")
     p.add_argument("--num-hints", type=int, default=None,
         help="Maximum hint level. method_e/method_f create every level on every split; "
-             "method_ac/method_a sample up to two levels for SFT and create every "
+             "hint_reference/method_a sample up to two levels for SFT and create every "
              "level for RL/eval; other methods include the first N hints.")
     p.add_argument("--json", action="store_true", help="Force JSON output for all splits (instead of parquet for RL)")
     p.add_argument("--all-hint-levels", action="store_true",
-        help="method_ac/method_a: every hint level on every split, written as "
+        help="hint_reference/method_a: every hint level on every split, written as "
              "{split}__{method}__all_levels (teacher prompts for scripts/build_abstain_sft.py)")
     p.add_argument("--compose-k", type=int, default=None,
         help="Composed methods (baseline_composed): problems per datapoint. Selects the "
@@ -639,7 +639,7 @@ def main():
     p.add_argument("--compose-k", type=int, required=True, help="Problems per datapoint")
     p.add_argument("--split", required=True, help="Partition the source generations came from (e.g. sft_train)")
     p.add_argument("--source", required=True,
-        help="Single-problem generate output on that split, e.g. --method baseline "
+        help="Single-problem generate output on that split, e.g. --method no_hint_reference "
              "--num-samples 8 --sample-strategy random_correct")
     p.add_argument("--rounds", type=int, default=1,
         help="Must be 1: stitching preserves existing create_prompts datapoints without regrouping.")
@@ -685,9 +685,9 @@ def main():
                         "<solver-method> --num-samples <num-samples>` first (keeping "
                         "every raw sample and its correctness), then builds the "
                         "verifier data from its output.")
-    p.add_argument("--solver-method", default="method_ac",
+    p.add_argument("--solver-method", default="hint_reference",
                    help="Solver method whose RL model produces the aggregate "
-                        "(default: method_ac). Only used with --run-solver.")
+                        "(default: hint_reference). Only used with --run-solver.")
     p.add_argument("--solver-run-id",
                    help="Run identifier for the solver's RL model. Only used with --run-solver.")
     p.add_argument("--solver-split", default="sft_val",

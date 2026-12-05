@@ -2,8 +2,8 @@
 # Submits one k8s job per TASK, each running `run_jobs_temp.sh <task>
 # <data_name>` inside the pod -- which itself cycles through every run-id
 # (qwen2.5-1.5b/3b, qwen3-4b/8b), training a LoRA depth-accuracy classifier
-# on top of each run-id's baseline_rl model
-# (models/<data_name>/baseline_rl/<run_id>/model). Generates the pod
+# on top of each run-id's no_hint_reference_rl model
+# (models/<data_name>/no_hint_reference_rl/<run_id>/model, or the pre-rename baseline_rl/). Generates the pod
 # manifest in-memory (via sed substitution on submit_classifier_template.yaml,
 # which uses __TASK__/__DATA_NAME__/__GPUS__ placeholders) and pipes it
 # directly to `kubectl create -f -` -- no per-combo yaml/sh files are

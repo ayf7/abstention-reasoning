@@ -1,7 +1,7 @@
 """RL methods by name. Each method is one function, in its own file, that runs its training loop.
 
-    @register_rl_method("method_ac", reward_kwargs=("forced_penalty",))
-    def method_ac(trainer, *, lr=1e-6, n_samples=16, forced_penalty=0.1, ...):
+    @register_rl_method("hint_reference", reward_kwargs=("forced_penalty",))
+    def hint_reference(trainer, *, lr=1e-6, n_samples=16, forced_penalty=0.1, ...):
         for step in trainer.steps():
             ...
 
@@ -18,6 +18,10 @@ import inspect
 from omegaconf import OmegaConf, open_dict
 
 REGISTRY = {}
+
+# Pre-rename RL method names (see pipeline/core/method_names.py), accepted by apply().
+LEGACY_NAMES = {"baseline": "no_hint_reference", "method_ac": "hint_reference",
+                "method_b": "sys_2_continue", "abstain_grpo": "system_2_rollback"}
 
 # Parameter name -> the verl config keys it sets.
 ENGINE = {
@@ -68,6 +72,11 @@ def apply(config) -> tuple:
     import recipe.methods  # noqa: F401  registers every method file
 
     name = config.method.name
+    if name in LEGACY_NAMES:
+        print(f"Note: RL method {name!r} is now {LEGACY_NAMES[name]!r}; using {LEGACY_NAMES[name]}.")
+        name = LEGACY_NAMES[name]
+        with open_dict(config):
+            config.method.name = name
     if name not in REGISTRY:
         raise ValueError(f"unknown RL method {name!r}; registered: {sorted(REGISTRY)}")
     fn, reward_kwargs = REGISTRY[name]

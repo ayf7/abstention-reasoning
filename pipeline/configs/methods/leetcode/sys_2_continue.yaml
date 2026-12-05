@@ -1,9 +1,9 @@
-template_variant: method_b
+template_variant: sys_2_continue
 reward_function: compute_score_hint
 multi_turn: true
 max_turns: 6
 mask_response_tokens: true
-# As math/method_b: no canned lead-in before a forced request, and the request
+# As math/sys_2_continue: no canned lead-in before a forced request, and the request
 # lives inside the think block. Use with --data-name leetcode_o2 (the prompt states
 # gold's time complexity).
 hint_transition: false
@@ -11,13 +11,13 @@ nested_request: true
 reward_kwargs:
   hint_penalty: 0.1
   format_score: 0.1
-  # As math/method_b: requests made after the 4 hints ran out cost 0.2 each;
+  # As math/sys_2_continue: requests made after the 4 hints ran out cost 0.2 each;
   # more than 2 of them scores 0.
   exhausted_penalty: 0.2
   max_exhausted_requests: 2
-# RL loop: verl/recipe/methods/method_b.py
-rl_method: method_b
-# leetcode_o2's method_b RL run (t4096_s16_150step).
+# RL loop: verl/recipe/methods/sys_2_continue.py
+rl_method: sys_2_continue
+# leetcode_o2's method_b (now sys_2_continue) RL run (t4096_s16_150step).
 rl_params:
   total_steps: 150
   train_batch_size: 32

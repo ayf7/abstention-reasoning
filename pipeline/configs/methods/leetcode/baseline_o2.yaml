@@ -2,5 +2,5 @@ template_variant: baseline_o2
 reward_function: compute_score
 # States gold's time complexity in the prompt; use with --data-name leetcode_o2.
 reward_kwargs: {}
-# RL loop: verl/recipe/methods/baseline.py
-rl_method: baseline
+# RL loop: verl/recipe/methods/no_hint_reference.py
+rl_method: no_hint_reference

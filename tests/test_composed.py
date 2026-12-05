@@ -368,7 +368,7 @@ class ComposedGradingTests(unittest.TestCase):
         ok, meta = composed.check_correctness(primitive, "<answer> 0 + 1 </answer>")
         self.assertEqual(meta["error"], "no_answer_tag")
 
-    def test_ac_training_routes_to_baseline_composed_reward_and_rl_partitions(self):
+    def test_ac_training_routes_to_composed_reward_and_rl_partitions(self):
         from pipeline.commands.training import train_rl
 
         class LaunchCaptured(Exception):
@@ -390,7 +390,7 @@ class ComposedGradingTests(unittest.TestCase):
                              output_path=root / "output", wandb=False)
                 command = launch.call_args.args[0]
                 self.assertIn(f"custom_reward_function.path={REPO}/verl/recipe/shared/composed_reward.py", command)
-                self.assertIn("+method.name=method_ac", command)
+                self.assertIn("+method.name=hint_reference", command)
                 self.assertIn("+method.params.reward_function=compute_score", command)
                 self.assertIn("+custom_reward_function.reward_kwargs.base_reward_name=compute_score", command)
                 self.assertIn("+custom_reward_function.reward_kwargs.compose_aggregate=min", command)
@@ -431,16 +431,16 @@ class ComposedACRunnerTests(unittest.TestCase):
             env={**self.env, **env}, capture_output=True, text=True, check=False,
         )
 
-    def test_baseline_stitched_runner_creates_fixed_prompts_and_uses_one_round(self):
+    def test_stitched_runner_creates_fixed_prompts_and_uses_one_round(self):
         result = self.run_script("run_sft_data.sh", ["countdown", "fake", "2"], MODE="composed_stitched")
         self.assertEqual(result.returncode, 0, result.stderr)
         commands = self.commands()
         self.assertEqual([c[0] for c in commands],
                          ["create_prompts", "create_prompts", "generate", "stitch_composed_sft"] * 2)
         for offset in (0, 4):
-            composed, baseline, _, stitch = commands[offset:offset + 4]
+            composed, single, _, stitch = commands[offset:offset + 4]
             self.assertEqual(composed[composed.index("--method") + 1], "baseline_composed")
-            self.assertEqual(baseline[baseline.index("--method") + 1], "baseline")
+            self.assertEqual(single[single.index("--method") + 1], "no_hint_reference")
             self.assertEqual(stitch[stitch.index("--rounds") + 1], "1")
 
     def test_baseline_stitched_runner_preserves_shards_and_rejects_regrouping(self):
@@ -457,25 +457,35 @@ class ComposedACRunnerTests(unittest.TestCase):
         self.assertEqual([c[0] for c in self.commands()],
                          ["generate", "stitch_composed_sft", "generate", "stitch_composed_sft"])
 
-    def test_training_selects_latest_dated_single_problem_baseline(self):
-        for group, run in (
-            ("baseline_rl", "10_05-baseline-qwen3-4b"),
+    def test_training_selects_latest_dated_single_problem_no_hint_reference(self):
+        def add_runs(*runs):
+            for group, run in runs:
+                model = self.root / "models/countdown" / group / run / "model"
+                model.mkdir(parents=True)
+                (model / "config.json").write_text("{}")
+
+        def base_model():
+            self.log.unlink(missing_ok=True)
+            result = self.run_script("run_train_composer_ac.sh",
+                                     ["countdown", "qwen3-4b", "unused", "countdown", "true", "2"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sft = self.commands()[0]
+            return sft[sft.index("--base-model") + 1]
+
+        # Pre-rename runs (baseline_rl/MM_DD-baseline-*) compete by date with renamed ones.
+        add_runs(
+            ("no_hint_reference_rl", "10_05-no_hint_reference-qwen3-4b"),
             ("baseline_rl", "11_17-baseline-qwen3-4b"),
             ("baseline_rl", "11_25-baseline-qwen2.5-3b"),
             ("baseline_rl", "qwen3-4b"),
             ("baseline_composed_rl", "11_25-baseline_composed-qwen3-4b-k2"),
-        ):
-            model = self.root / "models/countdown" / group / run / "model"
-            model.mkdir(parents=True)
-            (model / "config.json").write_text("{}")
-        result = self.run_script("run_train_composer_ac.sh",
-                                 ["countdown", "qwen3-4b", "unused", "countdown", "true", "2"])
-        self.assertEqual(result.returncode, 0, result.stderr)
+        )
+        self.assertEqual(base_model(), "models/countdown/baseline_rl/11_17-baseline-qwen3-4b/model")
+        add_runs(("no_hint_reference_rl", "11_20-no_hint_reference-qwen3-4b"))
+        self.assertEqual(base_model(), "models/countdown/no_hint_reference_rl/11_20-no_hint_reference-qwen3-4b/model")
         commands = self.commands()
         self.assertEqual([c[0] for c in commands], ["train_sft", "create_prompts", "create_prompts", "train_rl"])
         sft, *_, rl = commands
-        self.assertEqual(sft[sft.index("--base-model") + 1],
-                         "models/countdown/baseline_rl/11_17-baseline-qwen3-4b/model")
         self.assertIn("--strip-think-tokens", sft)
         self.assertIn("data/countdown/sft_datasets/sft_train__method_ac_composed__k2__stitched.json", sft)
         self.assertIn("compose_aggregate=min", rl)
@@ -490,11 +500,11 @@ class ComposedACRunnerTests(unittest.TestCase):
         self.assertEqual(train_sft.call_args.kwargs["compose_k"], 2)
         self.assertEqual(train_rl.call_args.kwargs["reward_kwargs_overrides"], {"compose_aggregate": "min"})
 
-    def test_training_fails_without_dated_baseline_and_can_skip_sft(self):
+    def test_training_fails_without_dated_no_hint_reference_and_can_skip_sft(self):
         args = ["math", "qwen2.5-3b", "unused", "math_o3"]
         result = self.run_script("run_train_composer_ac.sh", args)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("No dated baseline_rl checkpoint", result.stderr)
+        self.assertIn("No dated no_hint_reference_rl (or legacy baseline_rl) checkpoint", result.stderr)
         self.assertEqual(self.commands(), [])
         result = self.run_script("run_train_composer_ac.sh", args, SFT_MODEL="existing/model")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -553,9 +563,11 @@ class ComposedACRunnerTests(unittest.TestCase):
         self.assertEqual([c[0] for c in self.commands()], ["create_prompts", "train_rl"])
         self.assertIn("existing/model", self.commands()[-1])
 
-    def test_data_runner_uses_existing_baseline_sources_and_fixed_stitching(self):
+    def test_data_runner_uses_existing_no_hint_reference_sources_and_fixed_stitching(self):
         sources = self.root / "data/countdown/sft_datasets"
         sources.mkdir(parents=True)
+        # The canonical traces win; pre-rename (baseline) traces are used when they are all there is.
+        (sources / "sft_train__no_hint_reference.json").write_text("[]")
         (sources / "sft_train__baseline.json").write_text("[]")
         (sources / "sft_val__baseline.shard000.json").write_text("[]")
         result = self.run_script("run_sft_data_composer_ac.sh", ["countdown", "2"])
@@ -564,7 +576,7 @@ class ComposedACRunnerTests(unittest.TestCase):
         self.assertEqual([c[0] for c in commands],
                          ["create_prompts", "stitch_composed_sft", "create_prompts", "stitch_composed_sft"])
         self.assertEqual([c[c.index("--source") + 1] for c in commands if c[0] == "stitch_composed_sft"], [
-            "data/countdown/sft_datasets/sft_train__baseline.json",
+            "data/countdown/sft_datasets/sft_train__no_hint_reference.json",
             "data/countdown/sft_datasets/sft_val__baseline.json",
         ])
         from pipeline.__main__ import main

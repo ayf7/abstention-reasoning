@@ -1,11 +1,11 @@
-template_variant: method_b
+template_variant: sys_2_continue
 reward_function: compute_score_hint
 multi_turn: true
 max_turns: 6
 mask_response_tokens: true  # Mask <response>...</response> tokens during SFT
 # Forced hint requests get no canned lead-in phrase, so <request></request> has
 # to be predicted from the reasoning state rather than triggered by a memorised
-# cue. This is the countdown port of math/method_b.
+# cue. This is the countdown port of math/sys_2_continue.
 hint_transition: false
 # The request lives inside the think block, so </think> is reached exactly once,
 # immediately before <answer>. That is what makes the counterfactual eval
@@ -15,5 +15,5 @@ nested_request: true
 reward_kwargs:
   hint_penalty: 0.1
   format_score: 0.1
-# RL loop: verl/recipe/methods/method_b.py
-rl_method: method_b
+# RL loop: verl/recipe/methods/sys_2_continue.py
+rl_method: sys_2_continue

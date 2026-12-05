@@ -1,9 +1,9 @@
-template_variant: method_ac
+template_variant: hint_reference
 reward_function: compute_score
 reward_kwargs: {}
-# RL loop: verl/recipe/methods/method_ac.py
-rl_method: method_ac
-# leetcode_o3's method_ac RL run (t4096_s8_1level_150step_force).
+# RL loop: verl/recipe/methods/hint_reference.py
+rl_method: hint_reference
+# leetcode_o3's method_ac (now hint_reference) RL run (t4096_s8_1level_150step_force).
 rl_params:
   total_steps: 150
   train_batch_size: 32

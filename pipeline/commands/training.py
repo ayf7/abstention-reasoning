@@ -10,6 +10,7 @@ from pathlib import Path
 
 from pipeline.core.io import json_exists, load_json, load_parquet_shards, save_json
 from pipeline.core.method import Method, resolve_data_name, resolve_models_name
+from pipeline.core.method_names import HINT_REFERENCE, canonical_rl_method_name
 from pipeline.core.utils import model_short_name as _get_model_short_name
 from pipeline.tasks import get_task
 
@@ -255,7 +256,7 @@ def train_sft(
     # Format: {method}-{run_id}
     # e.g., "simple-default"
     if experiment_name is None:
-        method_str = method_name if method_name else "default"
+        method_str = method.name if method is not None else "default"
         run_id_str = run_id if run_id else "default"
         experiment_name = f"{method_str}-{run_id_str}"
 
@@ -735,7 +736,7 @@ def train_classifier(
         project_name = f"{task_name}-classifier-{_model_project_tag(base_model)}"
 
     if experiment_name is None:
-        method_str = method_name if method_name else "default"
+        method_str = method.name if method is not None else "default"
         run_id_str = run_id if run_id else "default"
         experiment_name = f"{method_str}-{run_id_str}"
 
@@ -1357,7 +1358,8 @@ def train_rl(
         method.set_compose_k(compose_k)
 
     # A registered RL method (verl/recipe/methods/) replaces verl's PPO loop.
-    rl_method = rl_method_name or (method.rl_method if method is not None else None)
+    rl_method = canonical_rl_method_name(rl_method_name) if rl_method_name else None
+    rl_method = rl_method or (method.rl_method if method is not None else None)
     rl_signature: dict = {}
     cli_params: dict = {}
     if rl_method:
@@ -1414,13 +1416,13 @@ def train_rl(
         print("Note: --save-best needs room for the best and the final checkpoint; using --max-ckpt-to-keep 2")
         max_ckpt_to_keep = 2
 
-    # Default paths from method. method_ac trains on the "gen" half of
+    # Default paths from method. hint_reference trains on the "gen" half of
     # rl_train/rl_val (scripts/split_dataset.py's stratified subdivision) so
     # the "ver" half stays unseen by the solver's RL run, for later use by
     # create_verification_data's --run-solver step.
     if method is not None:
-        train_split = "rl_gen_train" if method.name == "method_ac" else "rl_train"
-        val_split = "rl_gen_val" if method.name == "method_ac" else "rl_val"
+        train_split = "rl_gen_train" if method.name == HINT_REFERENCE else "rl_train"
+        val_split = "rl_gen_val" if method.name == HINT_REFERENCE else "rl_val"
         if train_prompts_path is None:
             train_prompts_path = method.formatted_path(data_name, train_split)
         if val_prompts_path is None:
@@ -1435,7 +1437,7 @@ def train_rl(
         actor_model = str(sft_model_path)
     elif method is not None and run_id:
         if success_only:
-            source = Method.load("method_ac_composed" if method.composed else "method_ac", task_name)
+            source = Method.load("method_ac_composed" if method.composed else HINT_REFERENCE, task_name)
             source.set_compose_k(method.compose_k if method.composed else None)
             actor_model = str(source.rl_model_path(models_name, run_id))
         else:
@@ -1444,7 +1446,7 @@ def train_rl(
         raise ValueError("Either --base-model or --sft-model is required (or use --method and --run-id)")
 
     if experiment_name is None and not continue_run and resume_path is None:
-        method_str = method_name if method_name else "default"
+        method_str = method.name if method is not None else "default"
         run_id_str = run_id if run_id else "default"
         experiment_name = f"{datetime.now():%m_%d}-{method_str}-{run_id_str}"
 
@@ -1645,7 +1647,7 @@ def train_rl(
 
     # Resume with the saved name rather than changing its launch-date prefix.
     if experiment_name is None:
-        method_str = method_name if method_name else "default"
+        method_str = method.name if method is not None else "default"
         run_id_str = run_id if run_id else "default"
         experiment_name = run_dir.name if resume_path is not None else f"{method_str}-{run_id_str}"
         if continue_run or resume_path is not None:

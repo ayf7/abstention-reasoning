@@ -1,5 +1,0 @@
-template_variant: method_ac
-reward_function: compute_score
-reward_kwargs: {}
-# RL loop: verl/recipe/methods/method_ac.py
-rl_method: method_ac

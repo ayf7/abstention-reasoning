@@ -11,7 +11,7 @@ import re
 import time
 from pathlib import Path
 
-# method_ac / method_a: how many hint levels to sample per problem, and how
+# hint_reference / method_a: how many hint levels to sample per problem, and how
 # strongly to bias that sample toward the lower (less-hinted) levels. Weight
 # of level l is decay**l, so decay < 1 favors 0, 1, 2, ... over higher levels;
 # decay=1 would be uniform.
@@ -177,7 +177,7 @@ def create_prompts(
         num_hints: Number of hints to extract from prefix_hints (0-6). If None, no hint injection.
         data_name: Data directory name (default: task_name)
         compose_k: Problems per datapoint for composed methods (e.g. baseline_composed)
-        all_hint_levels: Fixed-hint methods (method_ac, method_a): emit every level
+        all_hint_levels: Fixed-hint methods (hint_reference, method_a): emit every level
             0..num_hints per problem on every split, written as
             `{split}__{method}__all_levels` so the sampled files stay in place
             (sampling teachers for scripts/build_abstain_sft.py).
@@ -759,16 +759,16 @@ def stitch_composed_sft(
     """Composed SFT data stitched from correct single-problem generations.
 
     source_path is a single-problem `generate` output on the same split (e.g.
-    --method baseline --sample-strategy random_correct). Every correct, cleanly
+    --method no_hint_reference --sample-strategy random_correct). Every correct, cleanly
     formatted trace is matched to its partition problem. Existing create_prompts
     datapoints are preserved, including their groups, order, and indices. A
-    datapoint is kept only if every subpart has a usable correct baseline trace.
+    datapoint is kept only if every subpart has a usable correct no-hint trace.
     Targets are re-graded, so every kept record is correct by construction.
 
     Only methods without subpart requests: a stitched trace never asks for a hint.
     For fixed-hint methods (e.g. method_ac_composed), hinted subparts acknowledge the prompt's expert
     solutions instead of repeating unaided reasoning. Unhinted subparts use
-    baseline reasoning. `rounds` must be 1; `seed` is retained for compatibility
+    no-hint reasoning. `rounds` must be 1; `seed` is retained for compatibility
     but does not change the existing prompt datapoints.
     """
     from pipeline.core.composed import (
@@ -1207,7 +1207,7 @@ def create_verification_data(
     data_name: str | None = None,
     models_name: str | None = None,
     run_solver: bool = False,
-    solver_method_name: str = "method_ac",
+    solver_method_name: str = "hint_reference",
     solver_run_id: str | None = None,
     solver_split: str = "sft_val",
     solver_output_path: Path | None = None,

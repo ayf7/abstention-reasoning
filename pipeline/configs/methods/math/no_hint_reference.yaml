@@ -1,0 +1,5 @@
+template_variant: no_hint_reference
+reward_function: compute_score
+reward_kwargs: {}
+# RL loop: verl/recipe/methods/no_hint_reference.py
+rl_method: no_hint_reference

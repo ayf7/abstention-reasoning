@@ -2,7 +2,7 @@
 r"""
 chain_method_a.py -- adaptive verifier/solver chaining for method_a.
 
-`evaluate --method method_ac` (the fixed-hint solver) and
+`evaluate --method hint_reference` (the fixed-hint solver) and
 `evaluate --method method_a` (the verifier) used to be run independently at
 every hint level for every problem, then stitched together after the fact by
 `combine_verifier_eval`: that means the (expensive) solver runs once per
@@ -28,7 +28,7 @@ stopped at:
 
 Once every rollout has a hint level (accepted, or forced despite rejection at
 its final round because there's nowhere further to go), all of
-them are rendered with the method_ac (solver) template and run through the
+them are rendered with the hint_reference (solver) template and run through the
 solver model exactly once, and checked against the ground truth with the
 task's own `check_correctness`.
 
@@ -44,7 +44,7 @@ round, so a crash (or Ctrl-C) doesn't have to redo already-decided rounds --
 rerunning the same command picks up from the last completed round. The
 checkpoint is removed once the run finishes and the real output is written.
 
-method_a's and method_c's fixed-hint solver is always the shared "method_ac"
+method_a's and method_c's fixed-hint solver is always the shared "hint_reference"
 generator/template -- only the verifier differs between the two methods (see
 chain_method_c.py for the method_c verifier, which checks a candidate
 *solution* instead of asking "can you solve this given the hints so far?").
@@ -57,7 +57,7 @@ Usage:
         --task "${TASK}" \
         --eval-dataset data/${TASK}/problems/eval.json \
         --verifier-model models/${TASK}/method_a_predictors/${RUN_ID}/model \
-        --solver-model models/${TASK}/method_ac_rl/${RUN_ID}/model \
+        --solver-model models/${TASK}/hint_reference_rl/${RUN_ID}/model \
         --num-samples 1 \
         --max-hints 5 \
         --async \
@@ -80,7 +80,7 @@ from pipeline.tasks import get_task
 # method_c -- only the verifier differs. Hardcoded rather than a CLI flag so
 # the two chain_method_*.py scripts can't accidentally point at mismatched
 # solver conventions.
-SOLVER_METHOD_NAME = "method_ac"
+SOLVER_METHOD_NAME = "hint_reference"
 VERIFIER_METHOD_NAME = "method_a"
 
 
@@ -387,7 +387,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-dataset", required=True, type=Path,
         help="Path to the raw eval partition (data/{task}/problems/eval.json)")
     p.add_argument("--verifier-model", required=True, help="Verifier (method_a) model path")
-    p.add_argument("--solver-model", required=True, help="Solver (method_ac) model path")
+    p.add_argument("--solver-model", required=True, help="Solver (hint_reference) model path")
     p.add_argument("--output", required=True, type=Path, help="Output path for combined results")
     p.add_argument("--num-samples", type=int, default=1,
         help="Independent rollouts per problem (default: 1)")

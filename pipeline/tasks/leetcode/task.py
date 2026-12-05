@@ -48,7 +48,7 @@ from pipeline.tasks.leetcode.verifier.verifier import PASS
 from pipeline.tasks.leetcode.verifier.sandbox import encode
 from pipeline.tasks.base import BaseTask
 
-# The nested tag grammar the method_b reward scores with (loaded by path, as in countdown).
+# The nested tag grammar the sys_2_continue reward scores with (loaded by path, as in countdown).
 _GRAMMAR_SPEC = importlib.util.spec_from_file_location(
     "nested_grammar", Path(__file__).resolve().parents[3] / "verl" / "recipe" / "shared" / "nested_grammar.py")
 _grammar = importlib.util.module_from_spec(_GRAMMAR_SPEC)
@@ -622,7 +622,7 @@ class LeetCodeTask(BaseTask):
         gt = {**gt, "mode": primitive.get("mode", "call"), "checker": primitive.get("checker", "value"),
               "test_entry": primitive.get("test_entry", primitive["entry"])}
         if hints := self.get_hints(primitive):
-            # method_b: request k is answered with step k alone.
+            # sys_2_continue: request k is answered with step k alone.
             gt["hint_exprs"] = [self._hint_step(hints, k) for k in range(1, len(hints) + 1)]
         return gt
 

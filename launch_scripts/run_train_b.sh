@@ -1,6 +1,6 @@
 #!/bin/bash
 # Generic train_sft + train_rl runner for one (task, model) combo, using the
-# baseline method and the math_o1 data/models namespace.
+# no_hint_reference method and the math_o1 data/models namespace.
 #
 # Usage: bash run_train_b.sh <task> <model_short_name> <hf_base_model> <data_name> [success_update_backbone] [compose_k] [alpha] [base] [sft_data_desc]
 #   e.g. bash run_train_b.sh math qwen2.5-1.5b Qwen/Qwen2.5-1.5B sql_conceptual true 2 0.5 0.1 ""
@@ -10,6 +10,7 @@
 # Both are embedded in the RL run id as _quad-a<alpha>_b<base>.
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 
 TASK="$1"
 MODEL="$2"
@@ -30,10 +31,10 @@ if [[ "${MODEL,,}" == *qwen3* ]]; then
   STRIP_THINK="--strip-think-tokens"
 fi
 
-# The baseline_rl model used to seed train_sft lives under a fixed
+# The no_hint_reference_rl model used to seed train_sft lives under a fixed
 # data/model namespace per task family, regardless of which DATA_NAME
-# variant is being trained on: math_o2 reuses math_o1's baseline_rl model,
-# and all sql_* tasks reuse sql_conceptual's baseline_rl model.
+# variant is being trained on: math_o2 reuses math_o1's model,
+# and all sql_* tasks reuse sql_conceptual's model.
 if [[ "${TASK}" == "math" ]]; then
   BASE_MODEL_DATA_NAME="math_o1"
 elif [[ "${TASK}" == "sql" ]]; then
@@ -42,7 +43,7 @@ else
   BASE_MODEL_DATA_NAME="${DATA_NAME}"
 fi
 
-# run_sft_data.sh writes sft_{train,val}__method_b__<SUFFIX>.json; the default
+# run_sft_data.sh writes sft_{train,val}__sys_2_continue__<SUFFIX>.json (or the pre-rename __method_b__ files); the default
 # lookup expects no suffix, so point train_sft at the suffixed files.
 SUFFIX="${SUFFIX:-hintmix}"
 DS_DIR="data/${DATA_NAME}/sft_datasets"
@@ -53,20 +54,20 @@ fi
 
 # python -m pipeline train_sft \
 #   --task "${TASK}" \
-#   --method method_b \
+#   --method sys_2_continue \
 #   --run-id "${RUN_ID}" \
-#   --base-model models/${BASE_MODEL_DATA_NAME}/baseline_rl/${RUN_ID}/model \
+#   --base-model "$(method_model_path "${BASE_MODEL_DATA_NAME}" no_hint_reference rl "${RUN_ID}")" \
 #   --data-name "${DATA_NAME}" \
-#   --dataset "${DS_DIR}/sft_train__method_b__${TRAIN_SUFFIX}.json" \
-#   --eval-dataset "${DS_DIR}/sft_val__method_b__${SUFFIX}.json" \
+#   --dataset "$(method_artifact_path "${DS_DIR}" sft_train sys_2_continue "${TRAIN_SUFFIX}" .json)" \
+#   --eval-dataset "$(method_artifact_path "${DS_DIR}" sft_val sys_2_continue "${SUFFIX}" .json)" \
 #   ${STRIP_THINK}
 
 
 python -m pipeline train_rl \
   --task "${TASK}" \
-  --method method_b \
+  --method sys_2_continue \
   --run-id "${RUN_ID}"_quad-a"${ALPHA}"_b"${BASE}" \
-  --sft-model "models/${DATA_NAME}/method_b_sft/${RUN_ID}/model" \
+  --sft-model "$(method_model_path "${DATA_NAME}" sys_2_continue sft "${RUN_ID}")" \
   --data-name "${DATA_NAME}" \
   --overwrite \
   --test-freq 25 \

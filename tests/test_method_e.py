@@ -98,17 +98,17 @@ class MethodEPromptsTests(unittest.TestCase):
                     ["No partial solution", "First step", "First step\nSecond step"],
                 )
                 e_records = self.create_records(task, "eval", [primitive])
-                ac_records = self.create_records(task, "eval", [primitive], method="method_ac")
+                ac_records = self.create_records(task, "eval", [primitive], method="hint_reference")
                 self.assertEqual(e_records, ac_records)
 
-    def test_method_ac_still_samples_only_two_sft_levels(self):
+    def test_hint_reference_still_samples_only_two_sft_levels(self):
         primitive = {
             "index": 0,
             "numbers": [1, 2, 3],
             "target": 6,
             "hint_exprs": ["1", "1 + 2", "1 + 2 + 3"],
         }
-        records = self.create_records("countdown", "sft_train", [primitive], method="method_ac")
+        records = self.create_records("countdown", "sft_train", [primitive], method="hint_reference")
         self.assertEqual(len(records), 2)
         self.assertEqual(len({r["hint_level"] for r in records}), 2)
 
@@ -125,7 +125,7 @@ class MethodEPromptsTests(unittest.TestCase):
                 actual = self.create_records("countdown", split, [primitive], method="method_f")
                 self.assertEqual(actual, expected)
 
-    def test_requires_positive_num_hints_like_method_ac(self):
+    def test_requires_positive_num_hints_like_hint_reference(self):
         primitive = {"index": 0, "numbers": [1, 2], "target": 3}
         for num_hints in (None, -1, 0):
             with self.subTest(num_hints=num_hints), self.assertRaises(ValueError):
@@ -229,9 +229,9 @@ class MethodETrainingConfigTests(unittest.TestCase):
                     },
                     (0.3, 20, False),
                 ),
-                ("method_ac", {}, None),
-                ("method_b", {}, None),
-                ("baseline", {}, None),
+                ("hint_reference", {}, None),
+                ("sys_2_continue", {}, None),
+                ("no_hint_reference", {}, None),
             ):
                 with self.subTest(method=method, options=options):
                     with (
@@ -251,14 +251,14 @@ class MethodETrainingConfigTests(unittest.TestCase):
                             **options,
                         )
                     command = launch.call_args.args[0]
-                    reward_name = "compute_score_hint" if method == "method_b" else "compute_score"
-                    if expected is None:  # baseline/method_ac/method_b run on the RL method registry
+                    reward_name = "compute_score_hint" if method == "sys_2_continue" else "compute_score"
+                    if expected is None:  # the core methods run on the RL method registry
                         self.assertIn(f"+method.name={method}", command)
                         self.assertIn(f"+method.params.reward_function={reward_name}", command)
                     else:
                         self.assertIn("actor_rollout_ref.rollout.n=8", command)
                         self.assertIn(f"custom_reward_function.name={reward_name}", command)
-                    source = "prompt" if method in {"method_ac", "method_e", "method_f"} else "rollout"
+                    source = "prompt" if method in {"hint_reference", "method_e", "method_f"} else "rollout"
                     self.assertIn(f"data.hint_metrics_source={source}", command)
                     self.assertIn(f"actor_rollout_ref.actor.use_kl_loss={method != 'method_f'}", command)
                     self.assertEqual("+trainer.save_best=True" in command, method != "method_f")
@@ -301,7 +301,7 @@ class MethodETrainingConfigTests(unittest.TestCase):
                 command = launch.call_args.args[0]
                 self.assertIn(f"trainer.total_training_steps={steps}", command)
                 self.assertIn(f"trainer.test_freq={frequency}", command)
-                self.assertIn(f"actor_rollout_ref.model.path={root}/models/countdown/method_ac_rl/trained-ac/model", command)
+                self.assertIn(f"actor_rollout_ref.model.path={root}/models/countdown/hint_reference_rl/trained-ac/model", command)
                 self.assertIn("actor_rollout_ref.actor.success_only=True", command)
                 self.assertIn(f"data.train_files={root}/countdown/problems_with_format/rl_train__method_f.parquet", command)
                 self.assertIn(f"data.val_files={root}/countdown/problems_with_format/rl_val__method_f.parquet", command)
@@ -482,7 +482,7 @@ bash "$1" countdown test unused countdown "$2"
                     )
                     self.assertIn(f"--run-id test-{suffix} ", command)
                     self.assertIn(flag, command.split())
-                    self.assertIn("--sft-model models/countdown/method_ac_sft/test/model", command)
+                    self.assertIn("--sft-model models/countdown/hint_reference_sft/test/model", command)
 
     def test_creates_all_prompts_only_when_a_split_is_missing(self):
         script = Path(__file__).resolve().parents[1] / "launch_scripts" / "run_train_e.sh"
@@ -534,7 +534,7 @@ bash "$1" countdown test unused countdown true
                 self.assertEqual(result.returncode, 7 if fail else 0, result.stderr)
                 if not fail:
                     self.assertTrue(calls[-1].startswith("-m pipeline train_rl "))
-                    self.assertIn("--sft-model models/countdown/method_ac_sft/test/model", calls[-1])
+                    self.assertIn("--sft-model models/countdown/hint_reference_sft/test/model", calls[-1])
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ many mix task support with unrelated generation/training refactors.
 
 - `pipeline/tasks/leetcode/`: task, code extraction/canonicalization, hint
   rendering, statement repair, test-generation helpers, and executable verifier.
-- LeetCode baseline, baseline_o2, A, B, C, and AC configs/templates.
+- LeetCode no_hint_reference (formerly baseline), baseline_o2, A, sys_2_continue (B), C, and hint_reference (AC) configs/templates.
 - Task registration and additive `create_primitives --sources` support.
 - Default-compatible task hooks for batched correctness, RL side services, and
   choosing the reward manager. Only LeetCode selects the batch reward manager.
@@ -178,9 +178,9 @@ Rerun the same command with the same output to reuse completed decoding:
 
 ```bash
 python -m pipeline generate --task countdown --model MODEL \
-  --method baseline --split sft_train --async --checkpoint-every 100
+  --method no_hint_reference --split sft_train --async --checkpoint-every 100
 python -m pipeline evaluate --task countdown --model rl \
-  --method baseline --run-id RUN_ID --async --checkpoint-every 100
+  --method no_hint_reference --run-id RUN_ID --async --checkpoint-every 100
 ```
 
 Checkpoints live beside the output in `.<output_filename>.partial/`, ignored
@@ -257,12 +257,12 @@ How a registry run's parameters are chosen, lowest to highest precedence:
    `max_turns`, `max_hints`, `nested_request`), and any of its `reward_kwargs` that the
    method function declares.
 3. The config's `rl_params`. LeetCode's tuned collaborator runs live here, e.g. o3
-   method_ac uses 150 steps, n 16, think 4096 + answer 512, and forced_penalty 0.1.
-4. Composed method_b sets `max_hints=K` (and `max_turns`) from K.
+   hint_reference uses 150 steps, n 16, think 4096 + answer 512, and forced_penalty 0.1.
+4. method_b_composed sets `max_hints=K` (and `max_turns`) from K.
 5. Explicit train_rl flags (`--learning-rate`→`lr`, `--kl-coef`→`kl_loss_coef`, batch
    sizes, steps, n, lengths). A flag the method doesn't take is an error.
 
-For math/countdown/sql, the effective verl config of baseline/method_ac/method_b/method_c
+For math/countdown/sql, the effective verl config of no_hint_reference/hint_reference/sys_2_continue/method_c
 and their composed variants was checked against the old PPO-path command. The only
 differences are extra reward kwargs that those scorers ignore.
 
@@ -277,15 +277,15 @@ Method × task support (`RL` = `train_rl`, `C` = `*_composed` variant):
 
 | Method | math | countdown | sql | leetcode | RL path |
 |---|---|---|---|---|---|
-| baseline / method_ac / method_b | RL, C | RL, C | RL | RL | registry |
+| no_hint_reference / hint_reference / sys_2_continue | RL, C | RL, C | RL | RL | registry |
 | method_c (verifier RL) | RL | RL | — | RL | registry |
-| method_a_self / method_b_abs / method_c_self / abstain_grpo | RL, C | RL, C | RL | RL | registry |
+| method_a_self / method_b_abs / method_c_self / system_2_rollback (formerly abstain_grpo) | RL, C | RL, C | RL | RL | registry |
 | method_e / method_f | RL, C | RL, C | RL | RL (configs added here) | PPO trainer |
 | method_a (predictor) / method_c_composed | C | C | — | — | SFT / verification data |
 | hint / hint_encourage | RL | RL | hint only | — | PPO trainer (no composed variant) |
 
 Deferred: composed self-abstention, method_a and method_c with the registry. A composed
-abstain should be per subpart (`<abstain>i</abstain>`, like method_b's
+abstain should be per subpart (`<abstain>i</abstain>`, like method_b_composed's
 `<request>i</request>`), which needs prompt, rollout and reward changes. The composed
 self configs above use one whole-response `<abstain>` until then.
 
@@ -311,7 +311,7 @@ python scripts/analysis/abstain_eval.py --task math ...
 
 Not supported, or intentionally not ported:
 
-- `code_output` has no method_ac/RL templates.
+- `code_output` has no hint_reference/RL templates.
 - LeetCode has no composed variants.
 - `hint`/`hint_encourage` have no composed configs.
 - Dev's generator change that stops every sample at `</think>` when

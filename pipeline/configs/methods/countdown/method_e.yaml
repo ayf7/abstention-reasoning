@@ -1,4 +1,4 @@
-template_variant: method_ac
+template_variant: hint_reference
 reward_function: compute_score
 reward_kwargs: {}
 success_loss_weight: 0.1

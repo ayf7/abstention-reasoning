@@ -1,6 +1,9 @@
-"""baseline: one attempt per prompt with no hints, GRPO on correctness.
+"""hint_reference (formerly method_ac): one attempt per prompt at the prompt's hint level, GRPO on test correctness.
 
-Defaults are train_rl's former defaults; rollouts are not forced to answer.
+Defaults are train_rl's, as for every task; the leetcode method config's rl_params
+holds leetcode_o3's method_ac (now hint_reference) RL run (t4096_s8_1level_150step_force): rollouts think for
+up to 4096 tokens, and one cut off mid-think gets 512 more to answer in, at a cost of
+forced_penalty.
 """
 import numpy as np
 
@@ -9,8 +12,8 @@ from verl.trainer.ppo import core_algos
 from recipe.methods.utils.registry import register_rl_method
 
 
-@register_rl_method("baseline")
-def baseline(
+@register_rl_method("hint_reference", reward_kwargs=("forced_penalty",))
+def hint_reference(
     trainer,
     *,
     total_steps: int = 400,
@@ -21,8 +24,11 @@ def baseline(
     kl_loss_coef: float = 0.001,
     max_prompt_length: int = 2048,
     max_response_length: int = 2048,
+    think_budget: int | None = None,
+    answer_budget: int = 0,
     max_turns: int = 6,  # generations per rollout; a stray request gets "No more hints" and goes on
     reward_function: str = "compute_score",
+    forced_penalty: float = 0.0,
     norm_adv_by_std: bool = True,
 ):
     for step in trainer.steps():

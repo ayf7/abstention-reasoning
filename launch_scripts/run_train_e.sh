@@ -7,6 +7,7 @@
 # The third argument is retained for compatibility with run_train_ac.sh but unused.
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 
 TASK="$1"
 MODEL="$2"
@@ -50,7 +51,7 @@ for SPLIT in sft_train sft_val rl_train rl_val eval rl_gen_train rl_gen_val rl_v
   fi
 done
 
-# Method E adds prefix-success prediction to the baseline RL objective:
+# Method E adds prefix-success prediction to the no_hint_reference RL objective:
 # --success-loss-weight: multiplier on the auxiliary binary cross-entropy
 #   loss. Total loss = RL loss + weight * success BCE; 0 disables its contribution.
 # --success-interval: predict final rollout correctness after every L valid
@@ -62,7 +63,7 @@ python -m pipeline train_rl \
   --task "${TASK}" \
   --method method_e \
   --run-id "${RUN_ID}" \
-  --sft-model "models/${DATA_NAME}/method_ac_sft/${MODEL}/model" \
+  --sft-model "$(method_model_path "${DATA_NAME}" hint_reference sft "${MODEL}")" \
   --data-name "${DATA_NAME}" \
   --success-loss-weight 0.01 \
   --success-interval 50 \

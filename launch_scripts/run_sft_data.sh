@@ -3,18 +3,19 @@
 # Launched per task via submit_sft_data_template.yaml.
 #
 # MODE=composed (default): SFT data for baseline_composed (K problems per datapoint, math/countdown only).
-# MODE=hints: the original method_b (hint mix) + method_ac SFT data.
+# MODE=hints: sys_2_continue (hint mix) + hint_reference SFT data.
 # MODE=composed_hints: method_b_composed (K subparts, <request>i</request> serves subpart i's
 #   full solution). A no-hint probe ranks difficulty and per-subpart pass rates; forced requests
 #   name the hardest subparts first, once the model is reasoning about that subpart.
 #   Malformed generations (bad/repeated ids, exhausted pool,
 #   broken grammar) are dropped. HINT_MIX keys must be 0..K.
 # MODE=composed_stitched: baseline_composed SFT data stitched from correct single-problem
-#   traces (baseline prompts, NUM_SAMPLES samples, 2048 tokens). Existing composed groups
+#   traces (no_hint_reference prompts, NUM_SAMPLES samples, 2048 tokens). Existing composed groups
 #   are preserved; a group is kept only when every subpart has a usable correct trace.
 #   Output: {split}__baseline_composed__k{K}__stitched.json (train with SFT_DATA_DESC=stitched).
 #   DP=<n> sets --data-parallel-size for generation.
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 
 TASK="$1"
 GEN_MODEL="${2:-Qwen/Qwen3-14B}"
@@ -22,7 +23,7 @@ COMPOSE_K="${3:-${COMPOSE_K:-2}}"
 MODE="${MODE:-composed}"
 # Exact share of examples per hint count. Each problem is capped at its count.
 HINT_MIX="${HINT_MIX:-0:0.4,1:0.3,2:0.3}"
-# Suffix for the output files: <split>__method_b__<SUFFIX>.json. Train on them with --dataset.
+# Suffix for the output files: <split>__sys_2_continue__<SUFFIX>.json. Train on them with --dataset.
 SUFFIX="${SUFFIX:-hintmix}"
 # Most hints any problem can get; must match the keys in HINT_MIX.
 MAX_HINTS="${MAX_HINTS:-2}"
@@ -79,15 +80,18 @@ elif [ "$MODE" = "composed_stitched" ]; then
       python -m pipeline create_prompts --task "${TASK}" --method baseline_composed \
         --compose-k "${COMPOSE_K}" --split "${SPLIT}" --data-name "${DATA_NAME}"
     fi
-    if [[ ! -f "data/${DATA_NAME}/problems_with_format/${SPLIT}__baseline.json" ]] &&
-       ! compgen -G "data/${DATA_NAME}/problems_with_format/${SPLIT}__baseline.shard*.json" > /dev/null; then
-      python -m pipeline create_prompts --task "${TASK}" --method baseline --split "${SPLIT}" \
+    PROMPT_STEM="data/${DATA_NAME}/problems_with_format/${SPLIT}"
+    # Prompts from before the rename are under __baseline (pipeline/core/method_names.py).
+    if [[ ! -f "${PROMPT_STEM}__no_hint_reference.json" && ! -f "${PROMPT_STEM}__baseline.json" ]] &&
+       ! compgen -G "${PROMPT_STEM}__no_hint_reference.shard*.json" > /dev/null &&
+       ! compgen -G "${PROMPT_STEM}__baseline.shard*.json" > /dev/null; then
+      python -m pipeline create_prompts --task "${TASK}" --method no_hint_reference --split "${SPLIT}" \
         --data-name "${DATA_NAME}"
     fi
-    # Single-problem traces at the baseline budget; problems with no correct sample are dropped.
+    # Single-problem traces at the no_hint_reference budget; problems with no correct sample are dropped.
     # generate resumes from an existing output, so a rerun only fills in missing problems.
-    SOURCE="data/${DATA_NAME}/.scratch/${SPLIT}__baseline__correct${NUM_SAMPLES}.json"
-    python -m pipeline generate --task "${TASK}" --method baseline --async \
+    SOURCE="$(method_artifact_path "data/${DATA_NAME}/.scratch" "${SPLIT}" no_hint_reference "correct${NUM_SAMPLES}" .json)"
+    python -m pipeline generate --task "${TASK}" --method no_hint_reference --async \
       --model "${GEN_MODEL}" --split "${SPLIT}" \
       --num-samples "${NUM_SAMPLES}" --sample-strategy random_correct \
       --max-new-tokens 2048 --data-name "${DATA_NAME}" --output "${SOURCE}" \
@@ -132,29 +136,29 @@ elif [ "$MODE" = "composed_hints" ]; then
 elif [ "$MODE" = "hints" ]; then
   for SPLIT in sft_train sft_val; do
     # generate resumes from existing outputs, so remove them to regenerate from scratch
-    rm -f "data/${DATA_NAME}/.scratch/${SPLIT}__baseline__probe.json" \
-          "data/${DATA_NAME}/sft_datasets/${SPLIT}__method_b__${SUFFIX}.json"
+    rm -f "data/${DATA_NAME}/.scratch/${SPLIT}__no_hint_reference__probe.json" \
+          "data/${DATA_NAME}/sft_datasets/${SPLIT}__sys_2_continue__${SUFFIX}.json"
 
-    python -m pipeline generate --task "${TASK}" --method baseline --async \
+    python -m pipeline generate --task "${TASK}" --method no_hint_reference --async \
       --model "${GEN_MODEL}" --split "${SPLIT}" --no-hints --num-samples 8 \
       --data-name "${DATA_NAME}" \
-      --output data/${DATA_NAME}/.scratch/${SPLIT}__baseline__probe.json
+      --output data/${DATA_NAME}/.scratch/${SPLIT}__no_hint_reference__probe.json
 
     # Schedule hints from that probe -- harder problems get more -- and oversample
     # until the worst hint bucket is half correct. The profile is derived in memory; only the
     # dataset is written.
-    python -m pipeline generate --task "${TASK}" --method method_b --async \
+    python -m pipeline generate --task "${TASK}" --method sys_2_continue --async \
         --model "${GEN_MODEL}" --split "${SPLIT}" --max-hints "${MAX_HINTS}" \
-        --hint-schedule data/${DATA_NAME}/.scratch/${SPLIT}__baseline__probe.json \
+        --hint-schedule data/${DATA_NAME}/.scratch/${SPLIT}__no_hint_reference__probe.json \
         --hint-mix "${HINT_MIX}" --target-correct-rate 0.5 \
-        --output "data/${DATA_NAME}/sft_datasets/${SPLIT}__method_b__${SUFFIX}.json" \
+        --output "data/${DATA_NAME}/sft_datasets/${SPLIT}__sys_2_continue__${SUFFIX}.json" \
         --data-name "${DATA_NAME}"
   done
 
-  python -m pipeline generate --task "${TASK}" --data-name "${DATA_NAME}" --method method_ac --model "${GEN_MODEL}" \
+  python -m pipeline generate --task "${TASK}" --data-name "${DATA_NAME}" --method hint_reference --model "${GEN_MODEL}" \
   --split sft_train --num-samples 8 --sample-strategy random_correct --async 
 
-  python -m pipeline generate --task "${TASK}" --data-name "${DATA_NAME}" --method method_ac --model "${GEN_MODEL}" \
+  python -m pipeline generate --task "${TASK}" --data-name "${DATA_NAME}" --method hint_reference --model "${GEN_MODEL}" \
   --split sft_val --num-samples 8 --sample-strategy random_correct --async 
 else
   echo "Unknown MODE: $MODE (expected composed, composed_hints or hints)" >&2

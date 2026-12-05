@@ -1,10 +1,12 @@
+# Older after-think variant of fixed-reward abstention GRPO. Not system_2_rollback,
+# which abstains mid-thought (system_2_rollback.yaml); not yet migrated.
 template_variant: method_c_self_composed
 composed: true
 reward_kwargs:
   compose_aggregate: min
 abstain: after_think
-# RL settings live in verl/recipe/methods/abstain_grpo.py.
-rl_method: abstain_grpo
+# RL settings live in verl/recipe/methods/system_2_rollback.py.
+rl_method: system_2_rollback
 rl_params:
   max_prompt_length: 2048
   max_response_length: 4096

@@ -1,7 +1,7 @@
-template_variant: baseline
+template_variant: no_hint_reference
 reward_function: compute_score
 # A finished but wrong attempt earns format_score (0.1 by default, as in the
 # other tasks); a sample cut off before </think> earns 0.
 reward_kwargs: {}
-# RL loop: verl/recipe/methods/baseline.py
-rl_method: baseline
+# RL loop: verl/recipe/methods/no_hint_reference.py
+rl_method: no_hint_reference

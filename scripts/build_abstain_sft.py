@@ -30,7 +30,7 @@ cost --hint-cost per level, as the v3 RL recipes label them:
 - method_c_self: per record, one passing sample answers, and one failed sample abstains
   when abstaining beats a failed answer there (V*(L+1) - lam > 0, V* over the samples).
 
---labels student --rule half (abstain_grpo, where abstaining scores 0.5 at every level): per
+--labels student --rule half (system_2_rollback, where abstaining scores 0.5 at every level): per
 record, abstain when its pass rate is below 0.5, from one failed sample (method_b_abs cuts it
 after a random paragraph break of the thinking), else one passing sample. Every level, the
 top one included, since each (problem, level) is its own prompt there.
@@ -228,7 +228,7 @@ def main():
                     help="pseudo-samples pulling a record's pass rate toward its level's mean (--labels student)")
     ap.add_argument("--suffix", default="", help="appended to the output names, e.g. __student")
     ap.add_argument("--rule", choices=("hint_chain", "half"), default="hint_chain",
-                    help="--labels student: the hint-chain rule (v3 recipes) or pass rate < 0.5 (abstain_grpo)")
+                    help="--labels student: the hint-chain rule (v3 recipes) or pass rate < 0.5 (system_2_rollback)")
     ap.add_argument("--methods", nargs="+",
                     help="Methods to build (default: all for teacher labels; method_a_self and method_c_self for student labels)")
     args = ap.parse_args()

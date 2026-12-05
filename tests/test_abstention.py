@@ -1,4 +1,5 @@
-"""Self-abstention methods (method_a_self, method_b_abs, method_c_self, abstain_grpo) and
+"""Self-abstention methods (method_a_self, method_b_abs, method_c_self, abstain_grpo,
+system_2_rollback) and
 their composed forms: reward wrapping, registry launches, prompts, SFT masking, generation."""
 
 import importlib.util
@@ -100,7 +101,7 @@ class LeetCodeAbstainRewardTests(unittest.TestCase):
 
 class RlMethodsTests(unittest.TestCase):
     def test_params_read_without_importing_the_registry(self):
-        params = rl_method_params("abstain_grpo")
+        params = rl_method_params("system_2_rollback")
         self.assertEqual(params["reward_function"], "compute_score_abstain")
         self.assertIn("abstain_position_allowed", params)
         with self.assertRaises(ValueError):
@@ -111,13 +112,30 @@ class RlMethodsTests(unittest.TestCase):
         from recipe.methods.utils import registry
 
         def norm_adv(dotlist):
-            config = OmegaConf.from_dotlist(["method.name=method_b", *dotlist])
+            config = OmegaConf.from_dotlist(["method.name=sys_2_continue", *dotlist])
             return registry.apply(config)[1]["norm_adv_by_std"]
 
         self.assertIs(norm_adv(["algorithm.norm_adv_by_std_in_grpo=False"]), False)
         self.assertIs(norm_adv([]), True)
         self.assertIs(norm_adv(["algorithm.norm_adv_by_std_in_grpo=False",
                                 "method.params.norm_adv_by_std=True"]), True)
+
+    def test_legacy_rl_method_names_resolve_in_pipeline_and_registry(self):
+        from omegaconf import OmegaConf
+        from recipe.methods.utils import registry
+
+        from pipeline.core.method_names import LEGACY_RL_METHOD_ALIASES, canonical_rl_method_name
+
+        self.assertEqual(canonical_rl_method_name("abstain_grpo", warn=False), "system_2_rollback")
+        self.assertEqual(canonical_rl_method_name("method_b_abs", warn=False), "method_b_abs")
+        self.assertEqual(registry.LEGACY_NAMES, LEGACY_RL_METHOD_ALIASES)
+        for legacy, canonical in LEGACY_RL_METHOD_ALIASES.items():
+            with self.subTest(legacy=legacy):
+                self.assertEqual(rl_method_params(legacy), rl_method_params(canonical))
+                config = OmegaConf.from_dotlist([f"method.name={legacy}"])
+                fn, params = registry.apply(config)
+                self.assertEqual(config.method.name, canonical)
+                self.assertIs(fn, registry.REGISTRY[canonical][0])
 
     def test_rows_per_group(self):
         import pandas as pd
@@ -192,9 +210,67 @@ class SelfAbstentionDataTests(unittest.TestCase):
         self.assertEqual(sorted(map(tuple, (r["hinted_subparts"] for r in rows[:4]))), [(), (1,), (1, 2), (2,)])
 
     def test_all_hint_levels_names_its_own_file(self):
-        output = create_prompts("countdown", method_name="method_ac", split_name="eval", num_hints=2,
+        output = create_prompts("countdown", method_name="hint_reference", split_name="eval", num_hints=2,
                                 all_hint_levels=True)
-        self.assertEqual(output.name, "eval__method_ac__all_levels.json")
+        self.assertEqual(output.name, "eval__hint_reference__all_levels.json")
+
+
+class MethodRenameTests(unittest.TestCase):
+    """Legacy method names (pipeline/core/method_names.py) resolve to the renamed configs,
+    and pre-rename artifacts are read in place."""
+
+    def test_legacy_method_names_load_the_renamed_configs(self):
+        for legacy, canonical in (("baseline", "no_hint_reference"), ("method_ac", "hint_reference"),
+                                  ("method_b", "sys_2_continue")):
+            with self.subTest(legacy=legacy):
+                method = Method.load(legacy, "math")
+                self.assertEqual((method.name, method.legacy_name), (canonical, legacy))
+        # abstain_grpo stays its own (after-think) method; only its RL objective was renamed.
+        method = Method.load("abstain_grpo", "math")
+        self.assertEqual((method.name, method.rl_method, method.abstain), ("abstain_grpo", "system_2_rollback",
+                                                                          "after_think"))
+        self.assertEqual(Method.load("method_b_abs", "math").legacy_name, None)
+
+    def test_system_2_rollback_abstains_mid_think_under_its_own_rl_method(self):
+        for task in ("math", "countdown", "leetcode"):
+            with self.subTest(task=task):
+                method = Method.load("system_2_rollback", task)
+                self.assertEqual((method.rl_method, method.abstain), ("system_2_rollback", "mid_think"))
+                self.assertEqual(method.rl_params["abstain_position_allowed"], "mid_think")
+                self.assertEqual(method.rl_params["abstain_score"], 0.5)
+                self.assertEqual(method.legacy_name, "method_b_abs")
+                self.assertTrue(method.load_template(task, "rl"))
+
+    def test_paths_fall_back_to_legacy_artifacts_only_when_canonical_is_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch("pipeline.core.method.DATA_ROOT", root / "data"), \
+                 patch("pipeline.core.method.MODELS_ROOT", root / "models"):
+                method = Method.load("no_hint_reference", "countdown")
+                prompts = root / "data/countdown/problems_with_format"
+                self.assertEqual(method.formatted_path("countdown", "sft_train"),
+                                 prompts / "sft_train__no_hint_reference.json")
+                prompts.mkdir(parents=True)
+                (prompts / "sft_train__baseline.json").touch()
+                (prompts / "rl_train__baseline.shard000.parquet").touch()
+                self.assertEqual(method.formatted_path("countdown", "sft_train"),
+                                 prompts / "sft_train__baseline.json")
+                self.assertEqual(method.formatted_path("countdown", "rl_train"),
+                                 prompts / "rl_train__baseline.parquet")
+                (prompts / "sft_train__no_hint_reference.json").touch()
+                self.assertEqual(method.formatted_path("countdown", "sft_train"),
+                                 prompts / "sft_train__no_hint_reference.json")
+
+                legacy_run = root / "models/countdown/baseline_rl/old-run"
+                legacy_run.mkdir(parents=True)
+                self.assertEqual(method.run_dir("countdown", "rl", "old-run"), legacy_run)
+                self.assertEqual(method.run_dir("countdown", "rl", "new-run"),
+                                 root / "models/countdown/no_hint_reference_rl/new-run")
+                # Pre-rename system_2_rollback runs were method_b_abs runs.
+                rollback = Method.load("system_2_rollback", "countdown")
+                old = root / "models/countdown/method_b_abs_rl/12_01-abstain_grpo-qwen3-4b_r0.3"
+                old.mkdir(parents=True)
+                self.assertEqual(rollback.run_dir("countdown", "rl", old.name), old)
 
 
 class AbstainSftBuilderTests(unittest.TestCase):
@@ -288,15 +364,17 @@ class SelfAbstentionLaunchTests(unittest.TestCase):
         self.assertIn("+method.params.lr=3e-06", cmd)
 
     def test_core_methods_run_on_the_registry(self):
-        for name, k in [("baseline", None), ("method_c", None), ("baseline_composed", 2)]:
+        for name, k, rl_method in [("no_hint_reference", None, "no_hint_reference"),
+                                   ("method_c", None, "method_c"),
+                                   ("baseline_composed", 2, "no_hint_reference")]:
             cmd, _ = self.launch(name, compose_k=k)
             self.assertEqual(cmd[1:3], ["-m", "recipe.methods.utils.main"], name)
-            self.assertIn(f"+method.name={name.removesuffix('_composed')}", cmd)
+            self.assertIn(f"+method.name={rl_method}", cmd)
             self.assertFalse(any(a.startswith("custom_reward_function.name=") for a in cmd), name)
         self.assertIn("+actor_rollout_ref.rollout.composed_k=2", cmd)
 
-    def test_method_b_hint_settings_become_method_params(self):
-        cmd, _ = self.launch("method_b")
+    def test_sys_2_continue_hint_settings_become_method_params(self):
+        cmd, _ = self.launch("sys_2_continue")
         for param in ("reward_function=compute_score_hint", "allow_hint=True", "max_turns=6",
                       "nested_request=True", "hint_penalty=0.1"):
             self.assertIn(f"+method.params.{param}", cmd)
@@ -318,7 +396,7 @@ class SelfAbstentionLaunchTests(unittest.TestCase):
 
     def test_composed_registry_launch_chains_rewards(self):
         cmd, _ = self.launch("abstain_grpo_composed", compose_k=2)
-        self.assertIn("+method.name=abstain_grpo", cmd)
+        self.assertIn("+method.name=system_2_rollback", cmd)
         self.assertIn("+actor_rollout_ref.rollout.composed_k=2", cmd)
         self.assertIn(f"+custom_reward_function.reward_kwargs.abstain_base_path={COMPOSED_REWARD}", cmd)
         self.assertIn(f"+custom_reward_function.reward_kwargs.base_reward_path={COUNTDOWN_REWARD}", cmd)
@@ -364,8 +442,8 @@ class LeetCodeLaunchTests(unittest.TestCase):
         self.assertIn("actor_rollout_ref.actor.success_loss_weight=0.1", cmd)
         self.assertEqual(env["VERIFIER_SOCKET"], "/test/verifier.sock")
 
-    def test_method_ac_takes_its_tuned_settings_from_the_config(self):
-        cmd, _ = self.launch("method_ac")
+    def test_hint_reference_takes_its_tuned_settings_from_the_config(self):
+        cmd, _ = self.launch("hint_reference")
         self.assertEqual(cmd[1:3], ["-m", "recipe.methods.utils.main"])
         self.assertIn("reward_model.reward_manager=batch", cmd)
         for param in ("total_steps=150", "n_samples=16", "think_budget=4096", "answer_budget=512",

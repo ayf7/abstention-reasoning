@@ -1,12 +1,13 @@
 #!/bin/bash
 # Generic train_sft + train_rl runner for one (task, model) combo, using the
-# baseline method and the math_o1 data/models namespace.
+# no_hint_reference method and the math_o1 data/models namespace.
 #
 # Usage: bash run_train.sh <task> <model_short_name> <hf_base_model> <data_name>
 #   e.g. bash run_train.sh math qwen2.5-1.5b Qwen/Qwen2.5-1.5B sql_conceptual
 # Launcher's arguments 5..9 (backbone, K, alpha, base, SFT suffix) are unused.
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 
 TASK="$1"
 MODEL="$2"
@@ -27,7 +28,7 @@ fi
 
 # python -m pipeline train_sft \
 #   --task "${TASK}" \
-#   --method baseline \
+#   --method no_hint_reference \
 #   --run-id "${RUN_ID}" \
 #   --base-model "${HF_MODEL}" \
 #   --data-name "${DATA_NAME}" \
@@ -35,9 +36,9 @@ fi
 
 python -m pipeline train_rl \
   --task "${TASK}" \
-  --method baseline \
+  --method no_hint_reference \
   --run-id "${RUN_ID}" \
-  --sft-model "models/${DATA_NAME}/baseline_sft/${RUN_ID}/model" \
+  --sft-model "$(method_model_path "${DATA_NAME}" no_hint_reference sft "${RUN_ID}")" \
   --data-name "${DATA_NAME}" \
   --overwrite  \
   --override actor_rollout_ref.rollout.val_kwargs.do_sample=True \

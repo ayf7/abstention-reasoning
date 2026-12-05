@@ -1,11 +1,11 @@
-"""method_b: the model asks for hints mid-thought with <request></request> and keeps going.
+"""sys_2_continue (formerly method_b): the model asks for hints mid-thought with <request></request> and keeps going.
 
 The hint loop (verl/workers/rollout/hint_loop.py) injects the next hint after each request;
 injected text is excluded from the loss (its document_mask is 0, which becomes the
 response mask). Reward: correctness, minus hint_penalty per hint, minus exhausted_penalty
 per request past the last hint; more than max_exhausted_requests of those scores 0.
 Defaults are train_rl's, as for every task; the leetcode method config's rl_params
-holds leetcode_o2's method_b RL run (t4096_s16_150step).
+holds leetcode_o2's method_b (now sys_2_continue) RL run (t4096_s16_150step).
 
 max_hints is 6 while the leetcode prompt promises 4 hints: requests 5 and 6 get
 "No more hints available." and count as exhausted (6 is also the rollout's default).
@@ -17,9 +17,9 @@ from verl.trainer.ppo import core_algos
 from recipe.methods.utils.registry import register_rl_method
 
 
-@register_rl_method("method_b", reward_kwargs=("hint_penalty", "format_score", "exhausted_penalty",
-                                               "max_exhausted_requests", "nested_request"))
-def method_b(
+@register_rl_method("sys_2_continue", reward_kwargs=("hint_penalty", "format_score", "exhausted_penalty",
+                                                     "max_exhausted_requests", "nested_request"))
+def sys_2_continue(
     trainer,
     *,
     total_steps: int = 400,

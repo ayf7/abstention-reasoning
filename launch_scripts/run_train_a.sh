@@ -1,9 +1,10 @@
 #!/bin/bash
 # Usage: bash launch_scripts/run_train_a.sh <task> <model_short_name> <hf_base_model> <data_name>
 # The HF model argument and launcher's arguments 5..9 are unused.
-# AC_RUN_ID selects the trained AC run; defaults to the model short name.
+# AC_RUN_ID selects the trained hint_reference (formerly method_ac) run; defaults to the model short name.
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 
 if (( $# < 4 )); then
   echo "Usage: $0 <task> <model_short_name> <hf_base_model> <data_name>" >&2
@@ -14,7 +15,7 @@ TASK="$1"
 MODEL="$2"
 DATA_NAME="$4"
 AC_RUN_ID="${AC_RUN_ID:-${MODEL}}"
-AC_MODEL="models/${DATA_NAME}/method_ac_rl/${AC_RUN_ID}/model"
+AC_MODEL="$(method_model_path "${DATA_NAME}" hint_reference rl "${AC_RUN_ID}")"
 NUM_HINTS="${NUM_HINTS:-5}"
 NUM_SAMPLES=10
 
@@ -27,7 +28,7 @@ case "${TASK}" in
 esac
 
 if [[ ! -f "${AC_MODEL}/config.json" ]]; then
-  echo "Trained Method AC model not found: ${AC_MODEL}. Set AC_RUN_ID to its run directory name." >&2
+  echo "Trained hint_reference model not found: ${AC_MODEL}. Set AC_RUN_ID to its run directory name." >&2
   exit 1
 fi
 
@@ -35,11 +36,13 @@ PROMPTS_DIR="data/${DATA_NAME}/problems_with_format"
 DS_DIR="data/${DATA_NAME}/sft_datasets"
 for SPLIT in train val; do
   SOLVER_SPLIT="rl_ver_${SPLIT}"
-  if [[ ! -f "${PROMPTS_DIR}/${SOLVER_SPLIT}__method_ac.parquet" ]] &&
+  # Prompts from before the rename are under __method_ac (pipeline/core/method_names.py).
+  if [[ ! -f "${PROMPTS_DIR}/${SOLVER_SPLIT}__hint_reference.parquet" && ! -f "${PROMPTS_DIR}/${SOLVER_SPLIT}__method_ac.parquet" ]] &&
+     ! compgen -G "${PROMPTS_DIR}/${SOLVER_SPLIT}__hint_reference.shard*.parquet" > /dev/null &&
      ! compgen -G "${PROMPTS_DIR}/${SOLVER_SPLIT}__method_ac.shard*.parquet" > /dev/null; then
     python -m pipeline create_prompts \
       --task "${TASK}" \
-      --method method_ac \
+      --method hint_reference \
       --data-name "${DATA_NAME}" \
       --split "${SOLVER_SPLIT}" \
       --num-hints "${NUM_HINTS}"
@@ -51,7 +54,7 @@ for SPLIT in train val; do
     --method method_a \
     --data-name "${DATA_NAME}" \
     --run-solver \
-    --solver-method method_ac \
+    --solver-method hint_reference \
     --solver-run-id "${AC_RUN_ID}" \
     --solver-split "${SOLVER_SPLIT}" \
     --solver-async \

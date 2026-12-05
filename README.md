@@ -23,7 +23,7 @@ pip install -e verl/    # RL trainer
 
 ## Quickstart
 
-The full `baseline` → `method_b` pipeline on `countdown` with a 1.5B student and Qwen3-14B as the teacher. Every path is written out: `--method` plus `--run-id` would derive the same ones, but spelling them makes the data flow between stages visible.
+The full `no_hint_reference` → `sys_2_continue` pipeline on `countdown` with a 1.5B student and Qwen3-14B as the teacher. Every path is written out: `--method` plus `--run-id` would derive the same ones, but spelling them makes the data flow between stages visible.
 
 ### 0. Problems — shared by every method
 
@@ -38,70 +38,70 @@ python -m pipeline create_partitions --task countdown --seed 42 \
 
 `create_partitions` writes one file per split (`sft_train`, `sft_val`, `rl_train`, `rl_val`, `eval`). Every method formats those same files, so the split is fixed once and recorded rather than recomputed per method.
 
-### 1. Baseline Training
+### 1. no_hint_reference training
 
 ```bash
-# Apply the baseline template to each partition
-python -m pipeline create_prompts --task countdown --method baseline --split all \
+# Apply the no_hint_reference template to each partition
+python -m pipeline create_prompts --task countdown --method no_hint_reference --split all \
     --data-name countdown
 
 # Teacher rollouts -> SFT data
-python -m pipeline generate --task countdown --method baseline --async \
+python -m pipeline generate --task countdown --method no_hint_reference --async \
     --model Qwen/Qwen3-14B --split sft_train \
     --data-name countdown
 
 # SFT the student on those rollouts
-python -m pipeline train_sft --task countdown --method baseline --run-id qwen2.5-1.5b \
+python -m pipeline train_sft --task countdown --method no_hint_reference --run-id qwen2.5-1.5b \
     --base-model Qwen/Qwen2.5-1.5B \
     --data-name countdown
 
-# RL from that SFT checkpoint -> the baseline model
-python -m pipeline train_rl --task countdown --method baseline --run-id qwen2.5-1.5b \
+# RL from that SFT checkpoint -> the no_hint_reference model
+python -m pipeline train_rl --task countdown --method no_hint_reference --run-id qwen2.5-1.5b \
     --data-name countdown
 
-python -m pipeline evaluate --task countdown --method baseline --model rl --async \
+python -m pipeline evaluate --task countdown --method no_hint_reference --model rl --async \
     --run-id qwen2.5-1.5b --split eval \
     --data-name countdown
 ```
 
-### 2. Method B Training
+### 2. sys_2_continue training
 
 ```bash
-# Apply the method_b template to the same partitions
-python -m pipeline create_prompts --task countdown --method method_b --split all \
+# Apply the sys_2_continue template to the same partitions
+python -m pipeline create_prompts --task countdown --method sys_2_continue --split all \
     --data-name countdown
 
 # Probe: how often does the teacher solve each problem unaided?
-python -m pipeline generate --task countdown --method baseline --async \
+python -m pipeline generate --task countdown --method no_hint_reference --async \
     --model Qwen/Qwen3-14B --split sft_train --no-hints --num-samples 8 \
     --data-name countdown \
-    --output data/countdown/.scratch/sft_train__baseline__probe.json
+    --output data/countdown/.scratch/sft_train__no_hint_reference__probe.json
 
 # Schedule hints from that probe -- harder problems get more -- and oversample
 # until half the set is correct. The profile is derived in memory; only the
 # dataset is written.
-python -m pipeline generate --task countdown --method method_b --async \
+python -m pipeline generate --task countdown --method sys_2_continue --async \
     --model Qwen/Qwen3-14B --split sft_train \
-    --hint-schedule data/countdown/.scratch/sft_train__baseline__probe.json \
+    --hint-schedule data/countdown/.scratch/sft_train__no_hint_reference__probe.json \
     --hint-target-fraction 0.5 --max-hints 4 --target-correct-rate 0.5 \
     --data-name countdown
 
-# Hint SFT on top of the baseline model
-python -m pipeline train_sft --task countdown --method method_b --run-id qwen2.5-1.5b \
-    --base-model models/countdown/baseline_rl/qwen2.5-1.5b/model \
+# Hint SFT on top of the no_hint_reference model
+python -m pipeline train_sft --task countdown --method sys_2_continue --run-id qwen2.5-1.5b \
+    --base-model models/countdown/no_hint_reference_rl/qwen2.5-1.5b/model \
     --data-name countdown
 
 # RL with the quadratic hint penalty. alpha is the swept parameter and is not
 # in the method config, so it must be passed here -- and it is the only thing
 # distinguishing the runs, which is why it is in the run id.
-python -m pipeline train_rl --task countdown --method method_b \
+python -m pipeline train_rl --task countdown --method sys_2_continue \
     --run-id qwen2.5-1.5b__quad-a0.5 \
-    --sft-model models/countdown/method_b_sft/qwen2.5-1.5b/model \
+    --sft-model models/countdown/sys_2_continue_sft/qwen2.5-1.5b/model \
     --reward-kwargs hint_penalty=0.1 hint_penalty_shape=quadratic hint_penalty_alpha=0.5 \
     --override algorithm.norm_adv_by_std_in_grpo=True \
     --data-name countdown
 
-python -m pipeline evaluate --task countdown --method method_b --model rl --async \
+python -m pipeline evaluate --task countdown --method sys_2_continue --model rl --async \
     --run-id qwen2.5-1.5b__quad-a0.5 --split eval \
     --data-name countdown
 ```
@@ -120,21 +120,41 @@ Each lives in `pipeline/tasks/{task}/` and implements the `BaseTask` interface: 
 
 ## Methods
 
-A *method* bundles a prompt-template variant, a reward function, and its RL settings into one named config (`pipeline/configs/methods/{task}/{method}.yaml`). The config name is also the name its artifacts carry on disk, so renaming a method renames its files. Four methods exist on countdown and competition math, three on code output (`method_b` is math-and-countdown only).
+A *method* bundles a prompt-template variant, a reward function, and its RL settings into one named config (`pipeline/configs/methods/{task}/{method}.yaml`). The config name is also the name its artifacts carry on disk (see *Method names* below for the renamed methods). Four methods exist on countdown and competition math, three on code output (`sys_2_continue` is math-and-countdown only).
+
+### Method names
+
+Four methods were renamed (`pipeline/core/method_names.py` holds the mapping):
+
+| Name | Formerly | |
+|---|---|---|
+| `no_hint_reference` | `baseline` | no hints |
+| `hint_reference` | `method_ac` | fixed hints in the prompt |
+| `sys_2_continue` | `method_b` | hint requests inside thinking |
+| `system_2_rollback` | `abstain_grpo` (run as `method_b_abs` + `--rl-method abstain_grpo`) | mid-thought abstention, fixed reward λ (`abstain_score`, default 0.5) |
+
+The old names still work as `--method` / `--rl-method` values and print a note. Artifacts written
+before the rename were **not** renamed: new runs write canonical names, and reads of prompts,
+datasets, scratch files and run directories fall back to the old name (`baseline_rl/`,
+`sft_train__method_b__*.json`, ...) only when the canonical one does not exist. `system_2_rollback`
+falls back to `method_b_abs` artifacts, whose prompts, SFT data and SFT checkpoints it shares.
+Launchers resolve paths the same way via `launch_scripts/lib/method_paths.sh`. Unmigrated methods
+(`*_composed`, `method_b_abs`, `method_a`/`c`/`e`/`f`, the after-think `abstain_grpo.yaml`) keep their names.
+Pipeline launchers: `run_pipeline_{no_hint_reference,hint_reference,sys_2_continue,system_2_rollback}.sh`.
 
 **Evaluated methods:**
 
 | Method | Behavior |
 |---|---|
-| `baseline` | Answer directly, never ask for a hint. The starting point for every other method. |
+| `no_hint_reference` | Answer directly, never ask for a hint. The starting point for every other method. |
 | `hint_encourage` | Multi-turn: ask for hints, with a bonus for admitting a wrong answer. |
-| `method_b` | Multi-turn hint-seeking inside a single `<think>` block, swept over the hint-penalty weight α. Countdown and competition math only. |
+| `sys_2_continue` | Multi-turn hint-seeking inside a single `<think>` block, swept over the hint-penalty weight α. Countdown and competition math only. |
 
 **SFT parents** — not evaluated on their own, but required to produce the hint methods above. Do not delete them:
 
 | Method | Parent of |
 |---|---|
-| `hint` | `hint_encourage`, `method_b` |
+| `hint` | `hint_encourage`, `sys_2_continue` |
 
 Model sizes used throughout: Qwen2.5-1.5B, Qwen2.5-3B, Qwen3-4B.
 
@@ -156,27 +176,27 @@ python -m pipeline create_prompts --task countdown --method method_ac_composed \
 
 python -m pipeline stitch_composed_sft --task countdown --method method_ac_composed \
   --compose-k 2 --split sft_train \
-  --source data/countdown/sft_datasets/sft_train__baseline.json \
+  --source data/countdown/sft_datasets/sft_train__no_hint_reference.json \
   --data-name countdown
 ```
 
-Like baseline stitching, this consumes the **existing prompt datapoints**:
+Like `baseline_composed` stitching, this consumes the **existing prompt datapoints**:
 it preserves their groups, order, and hint subsets, and skips datapoints unless
-every subpart has a usable correct unaided baseline trace, even hinted subparts.
+every subpart has a usable correct unaided no_hint_reference trace, even hinted subparts.
 For hinted subparts, the target says "For subpart x, the expert tells me that
 the solution is [solution]" using the provided solution; unhinted subparts use
-their baseline reasoning. It writes one example per eligible datapoint and requires `--rounds 1`.
+their no_hint_reference reasoning. It writes one example per eligible datapoint and requires `--rounds 1`.
 The output has the `__stitched.json` suffix.
 
 `bash launch_scripts/run_sft_data_composer_ac.sh countdown 2` prepares both SFT
-splits from existing `sft_{train,val}__baseline.json` files (shards also work).
+splits from existing `sft_{train,val}__no_hint_reference.json` files (shards also work).
 Set `BASELINE_SFT_DIR` to use another source directory. For Math, pass `math`;
 its default data namespace is `math_o3`. Existing prompt files are reused.
 
 `run_train_composer_ac.sh` accepts the training launcher's usual arguments.
-It initializes SFT from the latest dated `MM_DD-baseline-<model>/model` run
-(ordered by `MM_DD`) in `models/<data-name>/baseline_rl/`, then runs RL using
-`rl_train`/`rl_val` and the same composed baseline reward, with `min` aggregation
+It initializes SFT from the latest dated `MM_DD-no_hint_reference-<model>/model` run
+(ordered by `MM_DD`) in `models/<data-name>/no_hint_reference_rl/`, then runs RL using
+`rl_train`/`rl_val` and the same `baseline_composed` reward, with `min` aggregation
 and no hint penalty. Set `SFT_MODEL` to skip SFT.
 
 ### Method A: per-rollout predictor SFT
@@ -191,7 +211,7 @@ older aggregates that kept only one representative rollout.
 
 Method AC's default RL training/validation partitions are `rl_gen_train` and
 `rl_gen_val`. For a new Method A predictor, use `--run-solver --solver-method
-method_ac --solver-run-id <ac-run-id> --solver-split rl_ver_train` (and
+hint_reference --solver-run-id <ac-run-id> --solver-split rl_ver_train` (and
 `rl_ver_val` for validation), with the matching `--task` and `--data-name`.
 Pass an explicit `--output` for each SFT dataset, then use `train_sft --method
 method_a --completion-only-loss` with the AC checkpoint as `--base-model` and
@@ -242,7 +262,7 @@ artifact names, e.g. `eval__baseline_composed__k3.json` and results
 ```bash
 python -m pipeline create_prompts --task countdown --method baseline_composed --compose-k 3 --split all
 python -m pipeline evaluate --task countdown --method baseline_composed --compose-k 3 \
-    --model models/countdown/baseline_rl/qwen2.5-1.5b/model --split eval --async
+    --model models/countdown/no_hint_reference_rl/qwen2.5-1.5b/model --split eval --async
 ```
 
 Each subpart is graded by the base task's checker. `correct` means all K
@@ -270,13 +290,13 @@ re-graded. It supports methods without subpart requests only, such as
 `baseline_composed`.
 
 ```bash
-python -m pipeline generate --task countdown --method baseline --split sft_train --async \
+python -m pipeline generate --task countdown --method no_hint_reference --split sft_train --async \
     --model Qwen/Qwen3-14B --num-samples 8 --sample-strategy random_correct \
-    --output data/countdown/.scratch/sft_train__baseline__correct8.json
+    --output data/countdown/.scratch/sft_train__no_hint_reference__correct8.json
 python -m pipeline create_prompts --task countdown --method baseline_composed \
     --compose-k 2 --split sft_train
 python -m pipeline stitch_composed_sft --task countdown --compose-k 2 --split sft_train \
-    --source data/countdown/.scratch/sft_train__baseline__correct8.json
+    --source data/countdown/.scratch/sft_train__no_hint_reference__correct8.json
 # -> data/countdown/sft_datasets/sft_train__baseline_composed__k2__stitched.json
 ```
 
@@ -315,7 +335,7 @@ METHOD=method_b_composed bash launch_scripts/run_train_composer.sh math qwen2.5-
 ### Method E: prefix-success training
 
 `method_e` (countdown, math, SQL) uses Method AC's fixed-hint prompts, expanded
-over every hint level on every split. RL keeps the baseline correctness reward,
+over every hint level on every split. RL keeps the no_hint_reference correctness reward,
 GRPO update, KL settings, and rollout count (`--n-samples`, default 8), adding
 `success_loss_weight * BCE` for a sigmoid readout of the final hidden state after
 every `success_interval` generated response tokens. Each prediction point
@@ -326,7 +346,7 @@ Responses shorter than the interval contribute zero auxiliary loss.
 ```bash
 python -m pipeline train_rl --task math --data-name math_o3 --method method_e \
     --run-id qwen2.5-1.5b \
-    --base-model models/math_o1/baseline_rl/qwen2.5-1.5b/model \
+    --base-model models/math_o1/no_hint_reference_rl/qwen2.5-1.5b/model \
     --success-loss-weight 0.1 --success-interval 10 \
     --no-success-update-backbone
 ```
@@ -409,12 +429,12 @@ solver accuracy (the solver is frozen); `--save-best` can opt back into selectio
 
 ```bash
 bash launch_scripts/run_train_f.sh countdown qwen2.5-3b \
-    models/countdown/method_ac_rl/<trained-run>/model countdown
+    models/countdown/hint_reference_rl/<trained-run>/model countdown
 ```
 
 The launcher creates missing train/validation prompts. For direct CLI use, pass
 `--base-model <trained-ac-model>` to `python -m pipeline train_rl --method method_f`;
-without an explicit model, it looks up `method_ac_rl/<run-id>/model`. Training
+without an explicit model, it looks up `hint_reference_rl/<run-id>/model`. Training
 steps, validation frequency, and prediction interval remain overridable via
 `--total-steps`, `--test-freq`, and `--success-interval`.
 
@@ -431,8 +451,8 @@ unsupported configurations fail explicitly.
 
 ## LeetCode task
 
-`--task leetcode` adds executable Python grading, with configs for `baseline`,
-`baseline_o2`, `method_a`, `method_b`, `method_c`, and `method_ac`. Answers are
+`--task leetcode` adds executable Python grading, with configs for `no_hint_reference`,
+`baseline_o2`, `method_a`, `sys_2_continue`, `method_c`, and `hint_reference`. Answers are
 plain code inside `<answer>...</answer>`; fenced code inside the tags is also
 accepted. Correctness requires passing the tests and the gold-calibrated CPU
 time gate. Fixed-hint methods use the dataset's `hint_steps` ladder.
@@ -548,7 +568,7 @@ Three data layers under `data/{data_name}/`, distinguished by what is *in* a fil
 
 The RL parquet lives in `problems_with_format/`, not `sft_datasets/`: verl produces its own rollouts, so the file holds prompts and ground truth and no generations. Eval prompts sit there for the same reason; eval *results* go inside the run that produced them, under `models/{models_name}/`.
 
-Names are `{partition}__{method}` and `{partition}__{method}__{optional_desc}`. Every field is separated by `__`, because method names contain single underscores (`method_b`, `method_ac`) and a single-underscore desc separator would make `sft_train__method_b_generations` ambiguous. Hyphens are legal inside a field — that is what carries model slugs (`qwen3-4b-base`) and run descs (`quad-a0.5`).
+Names are `{partition}__{method}` and `{partition}__{method}__{optional_desc}`. Every field is separated by `__`, because method names contain single underscores (`sys_2_continue`, `hint_reference`) and a single-underscore desc separator would make `sft_train__sys_2_continue_generations` ambiguous. Hyphens are legal inside a field — that is what carries model slugs (`qwen3-4b-base`) and run descs (`quad-a0.5`).
 
 ```yaml
 data/{data_name}/
@@ -563,23 +583,23 @@ data/{data_name}/
 
     problems_with_format/   # partition + template + hints. no generations.
 
-        sft_train__baseline.json
-        sft_val__baseline.json
-        rl_train__baseline.parquet
-        rl_val__baseline.parquet
-        eval__baseline.json
+        sft_train__no_hint_reference.json
+        sft_val__no_hint_reference.json
+        rl_train__no_hint_reference.parquet
+        rl_val__no_hint_reference.parquet
+        eval__no_hint_reference.json
 
-        sft_train__method_b.json
-        sft_val__method_b.json
-        rl_train__method_b.parquet
-        rl_val__method_b.parquet
-        eval__method_b.json
+        sft_train__sys_2_continue.json
+        sft_val__sys_2_continue.json
+        rl_train__sys_2_continue.parquet
+        rl_val__sys_2_continue.parquet
+        eval__sys_2_continue.json
 
-        sft_train__method_ac.json   # A and C share one generation model
-        sft_val__method_ac.json
-        rl_train__method_ac.parquet
-        rl_val__method_ac.parquet
-        eval__method_ac.json
+        sft_train__hint_reference.json   # A and C share one generation model
+        sft_val__hint_reference.json
+        rl_train__hint_reference.parquet
+        rl_val__hint_reference.parquet
+        eval__hint_reference.json
 
         sft_train__method_a__qh_predictions.json    # predictors: SFT only, no RL
         sft_val__method_a__qh_predictions.json
@@ -587,16 +607,16 @@ data/{data_name}/
         sft_val__method_c__qhr_predictions.json
 
     sft_datasets/   # + teacher rollouts and correctness labels.
-        sft_train__baseline.json
-        sft_val__baseline.json
+        sft_train__no_hint_reference.json
+        sft_val__no_hint_reference.json
 
-        sft_train__method_b.json
-        sft_val__method_b.json
+        sft_train__sys_2_continue.json
+        sft_val__sys_2_continue.json
 
-        sft_train__method_ac.json
-        sft_val__method_ac.json
-        sft_train__method_ac__generations.internal.json  # not used for training. self-generated
-        sft_val__method_ac__generations.internal.json
+        sft_train__hint_reference.json
+        sft_val__hint_reference.json
+        sft_train__hint_reference__generations.internal.json  # not used for training. self-generated
+        sft_val__hint_reference__generations.internal.json
 
         sft_train__method_a__qh_predictions.json
         sft_val__method_a__qh_predictions.json
@@ -604,42 +624,42 @@ data/{data_name}/
         sft_val__method_c__qhr_predictions.json
 
     .scratch/   # intermediates read back by a later step, never trained on
-        sft_train__baseline__probe.json
+        sft_train__no_hint_reference__probe.json
 
 models/{models_name}/     # {method}_sft = SFT intermediate, {method}_rl = finished model, post-RL.
                            # {method}_predictors = SFT-only predictor (method_a only).
-        baseline_sft/
+        no_hint_reference_sft/
             qwen2.5-1.5b/
                 model/              # contains the hugging face.
                 evals/              # goes into the actual model folder not decoupled
             qwen2.5-3b/
             qwen3-4b-base/
             qwen3-4b/
-        baseline_rl/
+        no_hint_reference_rl/
             qwen2.5-1.5b/
             qwen2.5-3b/
             qwen3-4b-base/
             qwen3-4b-base__s2/      # seed replicate
             qwen3-4b/
-        method_b_sft/
-            qwen2.5-1.5b/           # SFT on top of baseline_rl
+        sys_2_continue_sft/
+            qwen2.5-1.5b/           # SFT on top of no_hint_reference_rl
             qwen2.5-3b/
             qwen3-4b-base/
-        method_b_rl/
+        sys_2_continue_rl/
             qwen2.5-1.5b__quad-a0.5/
             qwen2.5-3b__quad-a0.5/
             qwen3-4b-base__quad-a0.5/
-        method_ac_sft/
+        hint_reference_sft/
             qwen2.5-1.5b/
             qwen2.5-3b/
             qwen3-4b-base/
             qwen3-4b/
-        method_ac_rl/
+        hint_reference_rl/
             qwen2.5-1.5b/
             qwen2.5-3b/
             qwen3-4b-base/
             qwen3-4b/
-        method_a_predictors/       # SFT only, warm-started from method_ac_rl
+        method_a_predictors/       # SFT only, warm-started from hint_reference_rl
             qwen2.5-1.5b/
             qwen2.5-3b/
             qwen3-4b-base/
@@ -656,9 +676,9 @@ models/{models_name}/     # {method}_sft = SFT intermediate, {method}_rl = finis
             qwen3-4b/
 ```
 
-`method_ac` is the fixed-hint solver shared by Method A and C, trained the ordinary SFT+RL way. `method_a` and `method_c` are their respective verifiers (`method_a` predicts "can this be solved given the hints so far?", `method_c` checks a candidate solution): `method_a` is SFT-only, warm-started from `method_ac_rl` and landing straight in `models/{models_name}/method_a_predictors/`; `method_c` also gets an RL stage on top of its SFT warm-start (`models/{models_name}/method_c_predictors_sft/` -> `models/{models_name}/method_c_rl/`, the latter auto-derived like any other method).
+`hint_reference` is the fixed-hint solver shared by Method A and C, trained the ordinary SFT+RL way. `method_a` and `method_c` are their respective verifiers (`method_a` predicts "can this be solved given the hints so far?", `method_c` checks a candidate solution): `method_a` is SFT-only, warm-started from `hint_reference_rl` and landing straight in `models/{models_name}/method_a_predictors/`; `method_c` also gets an RL stage on top of its SFT warm-start (`models/{models_name}/method_c_predictors_sft/` -> `models/{models_name}/method_c_rl/`, the latter auto-derived like any other method).
 
-Names come from the method's config filename, so `baseline.yaml` produces `data/{data_name}/problems_with_format/sft_train__baseline.json` and `models/{models_name}/baseline_sft/`.
+Names come from the method's config filename, so `no_hint_reference.yaml` produces `data/{data_name}/problems_with_format/sft_train__no_hint_reference.json` and `models/{models_name}/no_hint_reference_sft/`.
 
 `--run-id` names the run directory verbatim and is **required** wherever a model path is derived. A run is `{model_slug}` or `{model_slug}__{desc}`, where `{desc}` marks a deviation from the default recipe — so a default run is the bare slug (`qwen2.5-1.5b`) and only the varying part is named (`qwen2.5-1.5b__quad-a0.5`, `qwen3-4b-base__s2`). Nothing is inferred from the base checkpoint; a name guessed in code would only drift from the convention.
 

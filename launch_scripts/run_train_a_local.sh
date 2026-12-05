@@ -10,6 +10,7 @@ TASK=math
 DATA_NAME=math_o3
 MODELS=(qwen2.5-3b qwen3-4b)
 GPUS=("0,1" "2,3")
+# Existing hint_reference runs, named before the method rename.
 AC_RUN_PREFIX=11_10-method_ac-
 
 if [[ ! -x "${PYTHON_BIN}" ]]; then
@@ -30,9 +31,11 @@ cd "${REPO}"
 # Prepare shared prompts before launching concurrent generation jobs.
 PROMPTS_DIR="data/${DATA_NAME}/problems_with_format"
 for SPLIT in rl_ver_train rl_ver_val; do
-  if [[ ! -f "${PROMPTS_DIR}/${SPLIT}__method_ac.parquet" ]] &&
+  # Prompts from before the rename are under __method_ac (pipeline/core/method_names.py).
+  if [[ ! -f "${PROMPTS_DIR}/${SPLIT}__hint_reference.parquet" && ! -f "${PROMPTS_DIR}/${SPLIT}__method_ac.parquet" ]] &&
+     ! compgen -G "${PROMPTS_DIR}/${SPLIT}__hint_reference.shard*.parquet" > /dev/null &&
      ! compgen -G "${PROMPTS_DIR}/${SPLIT}__method_ac.shard*.parquet" > /dev/null; then
-    python -m pipeline create_prompts --task "${TASK}" --method method_ac \
+    python -m pipeline create_prompts --task "${TASK}" --method hint_reference \
       --data-name "${DATA_NAME}" --split "${SPLIT}" --num-hints 5
   fi
 done

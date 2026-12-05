@@ -11,7 +11,7 @@ response into K single-answer responses -- the shared prefix up to the final
 </think> plus `<answer>{answer_i}</answer>` -- and scores each with the base
 reward function the method would use uncomposed. Every structural check, hint
 count and penalty of the base scorer therefore applies unchanged, so any
-method (baseline, method_b, ...) gets a composed variant by setting
+method (no_hint_reference, sys_2_continue, ...) gets a composed variant by setting
 `composed: true` in its config. train_rl routes the reward here and passes the
 base scorer as `base_reward_path` / `base_reward_name`.
 
