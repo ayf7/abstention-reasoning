@@ -11,18 +11,23 @@
 #                            order: create_prompts, sft_generate, train_sft, train_rl, evaluate.
 #   gen_model=HF_ID          model that writes the SFT data (default: Qwen/Qwen3-14B; sql: Qwen/Qwen3-32B)
 #   gpus=N                   data-parallel size for sft_generate and evaluate (default: 1)
+#   run_id=ID               SFT/input run ID (default: <model_short_name>).
+#                            For evaluate-only, the exact existing RL folder name.
+# New RL runs use MM_DD-baseline-<run_id>; evaluation in the same pipeline follows it.
 
 set -euo pipefail
 
 PIPELINE="train_rl"
 GEN_MODEL=""
 GPUS=1
+RUN_ID_OVERRIDE=""
 POSITIONAL=()
 for arg in "$@"; do
   case "${arg}" in
     pipeline=*) PIPELINE="${arg#*=}" ;;
     gen_model=*) GEN_MODEL="${arg#*=}" ;;
     gpus=*) GPUS="${arg#*=}" ;;
+    run_id=*) RUN_ID_OVERRIDE="${arg#*=}" ;;
     *=*) echo "Unknown option: ${arg}" >&2; exit 1 ;;
     *) POSITIONAL+=("${arg}") ;;
   esac
@@ -37,7 +42,8 @@ TASK="$1"
 MODEL="$2"
 HF_MODEL="$3"
 DATA_NAME="$4"
-RUN_ID="${MODEL}"
+RUN_ID="${RUN_ID_OVERRIDE:-${MODEL}}"
+RL_RUN_ID="${RUN_ID}"
 METHOD="baseline"
 
 STEPS=(create_prompts sft_generate train_sft train_rl evaluate)
@@ -98,10 +104,12 @@ if wants train_sft; then
 fi
 
 if wants train_rl; then
+  RL_RUN_ID="$(date +%m_%d)-${METHOD}-${RUN_ID}"
   python -m pipeline train_rl \
     --task "${TASK}" \
     --method "${METHOD}" \
     --run-id "${RUN_ID}" \
+    --experiment-name "${RL_RUN_ID}" \
     --sft-model "models/${DATA_NAME}/baseline_sft/${RUN_ID}/model" \
     --data-name "${DATA_NAME}" \
     --overwrite  \
@@ -115,7 +123,7 @@ if wants evaluate; then
   python -m pipeline evaluate \
     --task "${TASK}" \
     --method "${METHOD}" \
-    --run-id "${RUN_ID}" \
+    --run-id "${RL_RUN_ID}" \
     --data-name "${DATA_NAME}" \
     --model rl \
     --data-parallel-size "${GPUS}" \

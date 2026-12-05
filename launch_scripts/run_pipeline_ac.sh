@@ -20,9 +20,9 @@
 #                            overwrite baseline_rl-seeded runs)
 #   sft_base_data=NAME       data namespace of the baseline RL model train_sft starts from
 #                            (default: math_o3 for math, sql_2 for sql, else <data_name>)
-#   run_id=ID               exact run directory name for training/evaluation
-#                            (default: <model_short_name>[_from_base]); evaluate loads
-#                            models/<data_name>/method_ac_rl/<run_id>/model, not <hf_base_model>
+#   run_id=ID               SFT/input run ID (default: <model_short_name>[_from_base]).
+#                            For evaluate-only, the exact existing RL folder name.
+# New RL runs use MM_DD-method_ac-<run_id>; evaluation in the same pipeline follows it.
 
 set -euo pipefail
 
@@ -110,6 +110,7 @@ esac
 if [[ -n "${RUN_ID_OVERRIDE}" ]]; then
   RUN_ID="${RUN_ID_OVERRIDE}"
 fi
+RL_RUN_ID="${RUN_ID}"
 
 echo "=== ${METHOD} pipeline: ${PIPELINE} | task=${TASK} data=${DATA_NAME} model=${MODEL} (${HF_MODEL})"
 
@@ -142,10 +143,12 @@ if wants train_sft; then
 fi
 
 if wants train_rl; then
+  RL_RUN_ID="$(date +%m_%d)-${METHOD}-${RUN_ID}"
   python -m pipeline train_rl \
     --task "${TASK}" \
     --method "${METHOD}" \
     --run-id "${RUN_ID}" \
+    --experiment-name "${RL_RUN_ID}" \
     --sft-model "models/${DATA_NAME}/method_ac_sft/${RUN_ID}/model" \
     --data-name "${DATA_NAME}" \
     --overwrite  \
@@ -161,7 +164,7 @@ if wants evaluate; then
   python -m pipeline evaluate \
     --task "${TASK}" \
     --method "${METHOD}" \
-    --run-id "${RUN_ID}" \
+    --run-id "${RL_RUN_ID}" \
     --data-name "${DATA_NAME}" \
     --model rl \
     --data-parallel-size "${GPUS}" \
