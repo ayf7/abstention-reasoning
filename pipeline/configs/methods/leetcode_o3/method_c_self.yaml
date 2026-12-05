@@ -1,0 +1,4 @@
+template_variant: method_c_self
+abstain: after_think
+# RL settings live in verl/recipe/methods/method_c_self_v3.py (v1/v2 runs used rl_method: method_c_self).
+rl_method: method_c_self_v3

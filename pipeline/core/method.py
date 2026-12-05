@@ -99,6 +99,8 @@ class Method:
                                   # instead of after it, so </think> stays the single
                                   # irreversible commit point right before <answer>.
     rl_method: str | None = None
+    abstain: str | None = None  # Where the method may write <abstain>: "before_think",
+                                # "mid_think" or "after_think". None: it never abstains.
 
     # Backwards compatibility alias
     @property
@@ -147,6 +149,8 @@ class Method:
         # templates, the __suffix on every prompt and dataset file, and the
         # model group directory, so a `name:` key free to disagree with the
         # file it sits in would be a second source of truth for all three.
+        if data.get("abstain") not in (None, "before_think", "mid_think", "after_think"):
+            raise ValueError(f"{config_path}: abstain must be before_think, mid_think or after_think")
         if "rl_method" in data and (rl_owned := {"reward_function", "reward_kwargs", "max_turns", "max_hints"} & data.keys()):
             raise ValueError(f"{config_path}: rl_method {data['rl_method']!r} sets the reward; remove {sorted(rl_owned)}")
         return cls(
@@ -161,6 +165,7 @@ class Method:
             hint_transition=data.get("hint_transition", True),
             nested_request=data.get("nested_request", False),
             rl_method=data.get("rl_method"),
+            abstain=data.get("abstain"),
         )
 
     @staticmethod

@@ -13,6 +13,9 @@ forced_penalty from whatever it scored (so a forced failure can go negative).
 method_c's verifier rows carry a 0/1 label instead of tests: 1.0 for the
 right label, format_score for the wrong one, 0.0 for no label.
 
+The self-abstention methods (compute_score_abstain) may write <abstain> instead of
+answering: abstain_score where the method abstains, 0.0 elsewhere.
+
 method_b (compute_score_hint) asks for hints inline: a response that breaks the
 nested request grammar scores 0.0, a pass loses hint_penalty per hint used,
 and every request made after the hints ran out costs exhausted_penalty (more
@@ -67,6 +70,45 @@ def compute_score(data_sources, solution_strs, ground_truths, extra_infos=None, 
             "too_slow": float(r["verdict"] == TOO_SLOW),
             "infra_error": float(r["verdict"] == INFRA_ERROR),
         })
+    return scores
+
+
+def abstain_position(response: str) -> str | None:
+    """Where the response's first <abstain> sits: at_start, mid_think or after_think (None:
+    it has none). The response excludes the assistant prefix, which opens <think> for
+    method_b_abs and method_c_self, so at_start counts as mid-think for those (_ALLOWED)."""
+    i = response.find("<abstain>")
+    if i < 0:
+        return None
+    head = response[:i]
+    if not head.strip():
+        return "at_start"
+    return "after_think" if "</think>" in head else "mid_think"
+
+
+# Which abstain_position values each method's abstain_position_allowed accepts.
+_ALLOWED = {"before_think": {"at_start"}, "mid_think": {"at_start", "mid_think"}, "after_think": {"after_think"}}
+
+
+def compute_score_abstain(data_sources, solution_strs, ground_truths, extra_infos=None, uids=None,
+                          abstain_position_allowed="after_think", abstain_score=0.5, format_score=0.1,
+                          forced=None, forced_penalty=0.0, **kwargs):
+    """compute_score, plus abstain_score for a response that writes <abstain> where the method
+    abstains (abstain_position_allowed). Abstaining is not charged forced_penalty: a rollout
+    whose thinking ran out and then abstained (method_c_self) did not answer. An <abstain>
+    anywhere else scores as the answer it is not: 0."""
+    forced = [0.0] * len(solution_strs) if forced is None else [float(f) for f in forced]
+    allowed = _ALLOWED[abstain_position_allowed]
+    where = [abstain_position(s) for s in solution_strs]
+    scores = compute_score(data_sources, solution_strs, ground_truths, extra_infos, uids,
+                           format_score=format_score, forced=forced, forced_penalty=forced_penalty)
+    for sc, w in zip(scores, where):
+        sc["abstained"] = float(w in allowed)
+        sc["misplaced_abstain"] = float(w is not None and w not in allowed)
+        if sc["abstained"]:
+            sc["score"] = abstain_score
+        elif sc["misplaced_abstain"]:
+            sc["score"] = 0.0
     return scores
 
 

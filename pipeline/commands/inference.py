@@ -721,6 +721,7 @@ def generate(
         hint_transition=method.hint_transition if method else True,
         nested_request=method.nested_request if method else False,
         answer_budget=answer_budget,
+        abstain_after_think=method is not None and method.abstain == "after_think",
         min_words_after_hint=min_words_after_hint,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1242,6 +1243,7 @@ def evaluate(
     verbose: bool = False,
     seed: int | None = 42,
     no_hints: bool = False,
+    no_abstain: bool = False,
     force_answer: ForceAnswer | None = None,
     data_name: str | None = None,
     models_name: str | None = None,
@@ -1260,6 +1262,8 @@ def evaluate(
         no_hints: Counterfactual eval -- ban the hint request so the model must
             answer on its own. Everything else about the eval is unchanged, so
             the drop against a normal run measures what the hints were worth.
+        no_abstain: Counterfactual eval -- ban <abstain> so the model must answer;
+            gives the model's own pass rate at each hint level when committing.
         max_new_tokens, force_answer: Token budgets, as in generate.
         data_name: Data directory name (default: task_name)
         models_name: Models directory name (default: data_name)
@@ -1341,7 +1345,9 @@ def evaluate(
         seed=seed,
         nested_request=method.nested_request if method else False,
         ban_hint_requests=no_hints,
+        ban_abstain=no_abstain,
         answer_budget=answer_budget,
+        abstain_after_think=method is not None and method.abstain == "after_think",
     )
     # Generate
     prompts = [p["prompt"] for p in prompts_data]

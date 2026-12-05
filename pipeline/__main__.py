@@ -263,6 +263,7 @@ def cmd_evaluate(args):
         verbose=args.verbose,
         seed=args.seed,
         no_hints=args.no_hints,
+        no_abstain=args.no_abstain,
         force_answer=args.force_answer,
         data_name=args.data_name,
         models_name=args.models_name,
@@ -314,6 +315,7 @@ def cmd_train_sft(args):
         eval_dataset_path=eval_dataset_path,
         output_path=output_path,
         epochs=args.epochs,
+        evals_per_epoch=args.evals_per_epoch,
         batch_size=args.batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
@@ -392,6 +394,7 @@ def cmd_train_rl(args):
         continue_run=args.continue_run,
         save_best=args.save_best,
         best_metric=args.best_metric,
+        rl_method_name=args.rl_method,
         max_ckpt_to_keep=args.max_ckpt_to_keep,
         data_name=args.data_name,
         models_name=args.models_name,
@@ -649,6 +652,7 @@ def main():
     add_force_answer_arg(p, MAX_NEW_TOKENS_EXCLUSIVE)
     p.add_argument("--seed", type=int, default=42, help="Random seed for generation (default: 42)")
     p.add_argument("--no-hints", action="store_true", help="Counterfactual eval: block hint requests during decoding so the model must answer alone")
+    p.add_argument("--no-abstain", action="store_true", help="Counterfactual eval: block <abstain> during decoding so the model must answer")
     p.add_argument("--checkpoint-every", type=int, default=100, metavar="N",
                    help="Save generations every N prompts so a requeued job resumes instead of starting over (default: 100)")
     p.add_argument("--data-name", help="Data directory name under data/ (default: task name)")
@@ -697,6 +701,8 @@ def main():
                    "validation is skipped if not found)")
     p.add_argument("--output", help="Output path (default: models/{models_name}/{method}_sft/{run_id}/model)")
     p.add_argument("--epochs", type=int, default=3, help="Number of training epochs")
+    p.add_argument("--evals-per-epoch", type=int, default=1,
+                   help="Validation and checkpoint passes per epoch; the best by eval loss is kept")
     p.add_argument("--batch-size", type=int, default=4, help="Per-device batch size")
     p.add_argument("--gradient-accumulation-steps", type=int, default=4, help="Gradient accumulation steps")
     p.add_argument("--learning-rate", type=float, default=1e-5, help="Learning rate")
@@ -765,6 +771,7 @@ def main():
     p.add_argument("--reward-kwargs", nargs="*", metavar="KEY=VALUE", help="Override reward kwargs (e.g., --reward-kwargs hint_penalty=0.05 hint_bonus=0.1)")
     p.add_argument("--override", nargs="*", default=None, metavar="KEY=VALUE", help="Raw hydra overrides appended verbatim (e.g., --override ray_init.num_cpus=8)")
     p.add_argument("--shuffle-seed", type=int, default=None, help="Seed for shuffling training data (default: 1, set to randomize order across runs)")
+    p.add_argument("--rl-method", help="Registered RL method (verl/recipe/methods/) to run instead of the method config's rl_method")
     p.add_argument("--data-name", help="Data directory name under data/ (default: task name)")
     p.add_argument("--models-name", help="Models directory name under models/ (default: data-name)")
     p.set_defaults(func=cmd_train_rl)

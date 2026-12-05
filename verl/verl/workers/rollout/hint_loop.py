@@ -77,6 +77,17 @@ _VALID_REQUEST_RE = re.compile(re.escape(VALID_REQUEST))
 _ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
 
 
+# What a forced commit opens the response with (method_a_self v3). The newline is part of
+# it because the model writes "<think>\n" as '<th', 'ink', '>\n': '>' followed by '\n' is
+# a split it never produces.
+FORCED_COMMIT = "<think>\n"
+
+
+# What the self-abstention models write between </think> and <answer> or <abstain>. It
+# merges into the </think> token ('>\n'), so the two tags differ only inside the tag.
+AFTER_THINK = "\n"
+
+
 def hint_injection(hint_text: str, nested: bool) -> str:
     """The environment's turn: the hint, plus a reopened <think> when the request
     was made outside the block. Inline requests never left it, so reopening one
@@ -84,6 +95,45 @@ def hint_injection(hint_text: str, nested: bool) -> str:
     if nested:
         return "\n<response>" + hint_text + "</response>\n"
     return "\n<response>" + hint_text + "</response>\n<think>\n"
+
+
+def locate(tokenizer, ids: Sequence[int], tag: str) -> Optional[Tuple[int, int]]:
+    """Token span [start, end) of the first ``tag`` in the decoded ``ids``, or None.
+
+    Searched in text, not token ids: a sampled tag need not use the tokenizer's own
+    split of it. ``start`` is the token holding the tag's first character, ``end``
+    the first prefix length whose decoding holds the whole tag.
+    """
+    at = tokenizer.decode(ids).find(tag)
+    if at < 0:
+        return None
+
+    def first(chars: int, lo: int) -> int:
+        hi = len(ids)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if len(tokenizer.decode(ids[:mid])) >= chars:
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
+
+    start = first(at + 1, 0) - 1
+    return start, first(at + len(tag), start + 1)
+
+
+def reopen(tokenizer, ids: Sequence[int], tag: str, tail: str) -> Tuple[List[int], int]:
+    """``ids`` cut right after their first ``tag``, then ``tail``, and where that boundary starts.
+
+    The text from the token holding the tag's first character on is tokenized again with
+    ``tail`` appended, so the boundary splits as the model writes it: it writes
+    "</think>\n\n" as '</', 'think', '>\n\n', and token ids cut at '>' plus an encoded
+    "\n\n" are a split it never produces. Returns (new ids, index of the first new token).
+    """
+    start, end = locate(tokenizer, ids, tag)
+    text = tokenizer.decode(ids[start:end])
+    text = text[:text.index(tag) + len(tag)]
+    return list(ids[:start]) + list(tokenizer(text + tail, add_special_tokens=False)["input_ids"]), start
 
 
 @dataclass
@@ -135,6 +185,10 @@ class HintLoopConfig:
     answer_budget: int = 0
     # Requests live inside the <think> block rather than after it.
     nested_request: bool = False
+    # The model writes <answer> or <abstain> after </think>: a truncated rollout
+    # gets "</think>" + AFTER_THINK closed for it and then chooses, instead of having
+    # <answer> opened.
+    decide_after_think: bool = False
 
 
 @dataclass
@@ -470,7 +524,8 @@ class HintLoop:
             # produced "</answer></answer>", which the structure validator
             # rejects -- the forced answers were scored 0 for being malformed,
             # the exact failure this forcing exists to prevent.
-            if self.tokenizer.decode(gen.token_ids).rstrip().endswith("</answer>"):
+            text = self.tokenizer.decode(gen.token_ids)
+            if text.rstrip().endswith("</answer>") or (self.config.decide_after_think and "<abstain>" in text):
                 st.think_truncated = 1.0
             else:
                 st.append(self._closing_tokens, trainable=False)
@@ -479,6 +534,66 @@ class HintLoop:
 
         self._sample_log(8, lambda: f"Forced an answer for {len(targets)} truncated rollout(s)")
         return len(targets)
+
+    # ------------------------------------------------- abstention branches
+
+    def force_commit(self, states: Sequence[RolloutState]) -> None:
+        """Open every rollout with an injected FORCED_COMMIT, so none abstains before thinking."""
+        tokens = self._encode(FORCED_COMMIT)
+        for st in states:
+            st.append(tokens, trainable=False)
+
+    def abstain_branches(self, states: Sequence[RolloutState], position: str, k: int) -> List[List[str]]:
+        """k completions of the commit branch, per rollout.
+
+        Returns, per rollout, the full response text of each branch (empty when it
+        has none). These are scored, not trained on.
+
+        ``after_think``: every rollout that closed </think>, whatever it wrote next.
+        Its branches answer: <answer> is opened after </think> and gets the answer budget.
+        ``mid_think``: only rollouts that abstained while thinking. Their branches continue
+        the thought from just before <abstain>, under the same think budget, and
+        may still abstain later; truncated branches get a forced answer.
+        """
+        if position not in ("after_think", "mid_think"):
+            raise ValueError(f"abstain branches need after_think or mid_think, not {position!r}")
+        out: List[List[str]] = [[] for _ in states]
+        branches: List[Tuple[int, RolloutState]] = []
+        answer_targets: List[Tuple[int, List[int]]] = []
+        for st in states:
+            generated = [t for seg in st.partials[1:] for t in seg]
+            if position == "after_think":
+                if locate(self.tokenizer, generated, "</think>") is None:
+                    continue
+                prefix, _ = reopen(self.tokenizer, generated, "</think>", AFTER_THINK + "<answer>")
+                answer_targets.append((st.index, prefix))
+            else:
+                tag = locate(self.tokenizer, generated, "<abstain>")
+                if tag is None or locate(self.tokenizer, generated[:tag[0]], "</think>") is not None:
+                    continue  # no mid-think decision
+                prefix = generated[:tag[0]]
+                for _ in range(k):
+                    b = RolloutState(index=st.index, prompt_ids=list(st.prompt_ids) + prefix, hints=[])
+                    b.response_len = len(prefix)
+                    branches.append((st.index, b))
+        by_index = {st.index: st for st in states}
+
+        if answer_targets:
+            prompts = [list(by_index[i].prompt_ids) + prefix for i, prefix in answer_targets for _ in range(k)]
+            gens = self.engine.generate_batch(prompts, [self.config.answer_budget] * len(prompts), mode="answer")
+            for j, gen in enumerate(gens):
+                i, prefix = answer_targets[j // k]
+                text = self.tokenizer.decode(prefix + list(gen.token_ids))
+                out[i].append(text if text.rstrip().endswith("</answer>") else text + "</answer>")
+
+        if branches:
+            bstates = [b for _, b in branches]
+            self.run_rounds(bstates)
+            self.force_answers(bstates)
+            for i, b in branches:
+                prefix = b.prompt_ids[len(by_index[i].prompt_ids):]
+                out[i].append(self.tokenizer.decode(prefix + [t for seg in b.partials[1:] for t in seg]))
+        return out
 
     def answer_scaffold(self, text: str) -> Optional[str]:
         """Text to append so a truncated rollout can open a valid <answer>.
@@ -495,17 +610,20 @@ class HintLoop:
             return self._answer_scaffold_nested(text)
 
         tags = re.findall(TAG_PATTERN, text)
-        i, n = 0, len(tags)
+        # Without an assistant prefix the model opens <think> itself.
+        i, n = (1 if tags[:1] == ["<think>"] else 0), len(tags)
         while True:
             if i == n:
                 # Still inside a think block -- the assistant prefix opens one,
                 # and this is where the great majority of truncations land.
-                return "\n</think>\n\n<answer>"
+                return "\n</think>" + AFTER_THINK if self.config.decide_after_think else "\n</think>\n\n<answer>"
             if tags[i] != "</think>":
                 return None
             i += 1
             if i == n:
-                return "\n<answer>"  # think closed, branch not chosen yet
+                # think closed, branch not chosen yet
+                return AFTER_THINK if self.config.decide_after_think else "\n<answer>"
+
             if tags[i] == "<answer>":
                 # Mid-answer: let it finish; the caller appends </answer>.
                 return "" if i + 1 == n else None

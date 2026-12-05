@@ -281,7 +281,14 @@ def create_rl_sampler(data_config, dataset):
 
     # Use a sampler to facilitate checkpoint resumption.
     # If shuffling is enabled in the data configuration, create a random sampler.
-    if data_config.shuffle:
+    group_size = int(data_config.get("group_size", 1) or 1)
+    if data_config.shuffle and group_size > 1:
+        # Rows come in consecutive groups (e.g. one problem at every hint level)
+        # that a batch must hold whole: shuffle the groups, keep each together.
+        generator = torch.Generator()
+        generator.manual_seed(data_config.get("seed", 1))
+        sampler = GroupedRandomSampler(len(dataset), group_size, generator)
+    elif data_config.shuffle:
         train_dataloader_generator = torch.Generator()
         train_dataloader_generator.manual_seed(data_config.get("seed", 1))
         sampler = RandomSampler(data_source=dataset, generator=train_dataloader_generator)
@@ -290,6 +297,25 @@ def create_rl_sampler(data_config, dataset):
         sampler = SequentialSampler(data_source=dataset)
 
     return sampler
+
+
+class GroupedRandomSampler:
+    """Indices in random order of consecutive groups of `group_size` rows, each group kept in order."""
+
+    def __init__(self, num_rows: int, group_size: int, generator):
+        import torch
+
+        if num_rows % group_size:
+            raise ValueError(f"{num_rows} rows do not split into groups of {group_size}")
+        self.num_groups, self.group_size, self.generator = num_rows // group_size, group_size, generator
+        self._torch = torch
+
+    def __iter__(self):
+        for g in self._torch.randperm(self.num_groups, generator=self.generator).tolist():
+            yield from range(g * self.group_size, (g + 1) * self.group_size)
+
+    def __len__(self):
+        return self.num_groups * self.group_size
 
 
 if __name__ == "__main__":

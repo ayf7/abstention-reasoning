@@ -11,6 +11,8 @@ from pathlib import Path
 # of level l is decay**l, so decay < 1 favors 0, 1, 2, ... over higher levels;
 # decay=1 would be uniform.
 HINT_LEVELS_PER_PROBLEM = 2
+# Methods whose prompts carry one fixed hint level each (the rest inject the first N hints).
+FIXED_HINT_LEVEL_METHODS = {"method_ac", "method_a", "method_a_self", "method_b_abs", "method_c_self"}
 HINT_LEVEL_DECAY = 0.7
 
 from pipeline.core.io import load_json, save_json, save_parquet
@@ -197,6 +199,9 @@ def create_prompts(
         template_variant = getattr(task, "default_template_variant", None)
 
     assistant_prefix = getattr(task, "assistant_prefix", None)
+    # A method that abstains before thinking has no prefix: its first token is the decision.
+    if method is not None and method.abstain == "before_think":
+        include_assistant_prefix, assistant_prefix = False, None
     if all_hint_levels:
         desc = "all_levels"
     elif levels_per_problem != HINT_LEVELS_PER_PROBLEM:
@@ -313,7 +318,7 @@ def _create_prompts_single(
     # Determine format from output path
     fmt = "parquet" if str(output_path).endswith(".parquet") else "json"
     uses_fixed_hint_levels = (
-        method is not None and method.name in {"method_ac", "method_a"}
+        method is not None and method.name in FIXED_HINT_LEVEL_METHODS
     )
     if uses_fixed_hint_levels and num_hints is None:
         raise ValueError(f"{method.name} requires --num-hints")
@@ -322,7 +327,7 @@ def _create_prompts_single(
     if uses_fixed_hint_levels and num_hints == 0:
         raise ValueError(f"{method.name} requires --num-hints to be greater than 0")
     if all_hint_levels and not uses_fixed_hint_levels:
-        raise ValueError("all_hint_levels applies only to method_ac and method_a")
+        raise ValueError(f"all_hint_levels applies only to {sorted(FIXED_HINT_LEVEL_METHODS)}")
     # Record indices are primitive index * stride + position, distinct within a file.
     index_stride = num_hints + 1 if all_hint_levels else levels_per_problem
 

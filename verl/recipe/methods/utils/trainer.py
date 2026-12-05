@@ -132,10 +132,19 @@ class MethodTrainer(RayPPOTrainer):
             wg = self.actor_rollout_wg if self.ref_in_actor else self.ref_policy_wg
             return batch.union(wg.compute_ref_log_prob(batch))
 
-    def update_actor(self, step: Step, batch: DataProto) -> None:
+    def update_actor(self, step: Step, batch: DataProto, loss_mask: torch.Tensor | None = None) -> None:
+        """One policy update. `loss_mask` limits the tokens the loss covers (default: the response
+        mask); the batch keeps its response mask for logging. Skipped when the mask is empty."""
+        response_mask = batch.batch["response_mask"]
+        if loss_mask is not None:
+            if not loss_mask.any():
+                step.metrics["actor/skipped_update"] = 1
+                return
+            batch.batch["response_mask"] = loss_mask
         with step.timer("update_actor"):
             batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
             out = self.actor_rollout_wg.update_actor(batch)
+        batch.batch["response_mask"] = response_mask
         step.metrics.update(reduce_metrics(out.meta_info["metrics"]))
 
     # ---------- bookkeeping ----------

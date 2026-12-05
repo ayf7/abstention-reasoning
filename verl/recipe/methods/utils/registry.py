@@ -35,6 +35,10 @@ ENGINE = {
     "max_hints": ("actor_rollout_ref.rollout.max_hints",),
     "max_turns": ("actor_rollout_ref.rollout.max_turns",),
     "nested_request": ("actor_rollout_ref.rollout.nested_request",),
+    # Self-abstention: rows per problem kept together in a batch, and branches per abstaining rollout.
+    "group_size": ("data.group_size",),
+    "abstain_branches": ("actor_rollout_ref.rollout.abstain_branches",),
+    "force_commit": ("actor_rollout_ref.rollout.abstain_force_commit",),
 }
 
 

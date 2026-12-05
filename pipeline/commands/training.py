@@ -56,6 +56,7 @@ def train_sft(
     fsdp: str | None = None,
     data_name: str | None = None,
     models_name: str | None = None,
+    evals_per_epoch: int = 1,
 ) -> Path:
     """
     Train an SFT model on generated dataset.
@@ -64,7 +65,7 @@ def train_sft(
     trains using TRL's SFTTrainer.
 
     When a validation set is available (see eval_dataset_path), checkpoints
-    every epoch and keeps two: best/ (lowest eval_loss) and last/ (final
+    every 1/evals_per_epoch epoch and keeps two: best/ (lowest eval_loss) and last/ (final
     epoch), with model/ symlinked to best/ -- mirroring train_rl's
     best/last/model layout. Without a validation set there is no signal to
     pick a "best" epoch by, so only the final weights are saved, directly
@@ -94,6 +95,7 @@ def train_sft(
         project_name: Wandb project name (default: {task}-sft)
         experiment_name: Custom experiment name (default: {method}-{run_id}-{YYYYMMDD})
         include_wrong_valid_format: Include wrong answers with valid format (task-specific, default: False)
+        evals_per_epoch: Validation (and checkpoint) passes per epoch, when a validation set is used.
         fsdp: HF Trainer FSDP spec (e.g. "shard_grad_op auto_wrap"); launch with torchrun.
             The best epoch is still tracked and kept on disk, but not reloaded into memory
             at the end: the trainer's FSDP reload expects a native FSDP checkpoint, while
@@ -195,9 +197,10 @@ def train_sft(
         )
         # Count categories for logging
         num_correct = sum(1 for ex in filtered_examples if ex.get("correct", False))
-        num_wrong_valid = len(filtered_examples) - num_correct
+        num_abstained = sum(1 for ex in filtered_examples if ex.get("abstained", False))
+        num_wrong_valid = len(filtered_examples) - num_correct - num_abstained
         print(f"Loaded {len(data)} examples, keeping {len(filtered_examples)} "
-              f"({num_correct} correct, {num_wrong_valid} wrong-valid-format)")
+              f"({num_correct} correct, {num_abstained} abstained, {num_wrong_valid} wrong-valid-format)")
     else:
         # No custom filter: include_wrong_valid_format is task-specific, so a
         # task without one has no way to judge a wrong answer's format.
@@ -283,12 +286,15 @@ def train_sft(
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
     # Forced-answer records (generate --force-answer) carry a scaffold the
-    # model never wrote. Masking it needs a per-token loss mask, so these runs
+    # model never wrote, and abstained records carry a failed attempt before
+    # <abstain>. Masking either needs a per-token loss mask, so these runs
     # pre-tokenize and always hand TRL completion_only_loss=True; the prompt's
     # mask bits then carry the --completion-only-loss choice instead.
     mask_forced_scaffold = any(ex.get("forced_answer") for ex in filtered_examples)
-    if mask_forced_scaffold and mask_response_tokens:
-        raise ValueError("forced_answer records with mask_response_tokens are not supported")
+    mask_abstained = any(ex.get("abstained") for ex in filtered_examples)
+    pretokenize = mask_forced_scaffold or mask_abstained
+    if pretokenize and mask_response_tokens:
+        raise ValueError("forced_answer / abstained records with mask_response_tokens are not supported")
 
     def prompt_and_completion(ex: dict) -> tuple[str, str]:
         """Chat-templated prompt text, and the completion: the trailing
@@ -310,14 +316,18 @@ def train_sft(
     # Format data for SFT
     def format_examples(examples: list[dict]) -> list[dict]:
         formatted = []
-        if mask_forced_scaffold:
-            from pipeline.core.utils import tokenize_with_forced_scaffold_mask
+        if pretokenize:
+            from pipeline.core.utils import tokenize_with_abstain_mask, tokenize_with_forced_scaffold_mask
 
             prompt_bit = 0 if completion_only_loss else 1
             for ex in examples:
                 prompt, completion = prompt_and_completion(ex)
                 prompt_tokens = tokenizer.encode(prompt, add_special_tokens=False)
-                if ex.get("forced_answer"):
+                # Abstained first: only its <abstain> is trained, and one cut from a forced
+                # attempt no longer holds the forced-answer scaffold.
+                if ex.get("abstained"):
+                    completion_tokens, mask = tokenize_with_abstain_mask(completion, tokenizer)
+                elif ex.get("forced_answer"):
                     completion_tokens, mask = tokenize_with_forced_scaffold_mask(
                         completion, tokenizer
                     )
@@ -369,6 +379,9 @@ def train_sft(
     if mask_forced_scaffold:
         n_forced = sum(1 for ex in filtered_examples if ex.get("forced_answer"))
         print(f"  Masking the forced-answer scaffold in {n_forced} examples")
+    if mask_abstained:
+        n_abstained = sum(1 for ex in filtered_examples if ex.get("abstained"))
+        print(f"  Training only <abstain> in {n_abstained} abstained examples")
     if mask_response_tokens:
         print("  Using segmented tokenization for response masking")
         print("  Masking \\n<response>...</response>\\n spans")
@@ -408,10 +421,16 @@ def train_sft(
     run_root = output_path.parent
     has_eval = eval_dataset is not None
 
-    # Training config. With a validation set, checkpoint every epoch and
+    # Training config. With a validation set, checkpoint evals_per_epoch times per epoch and
     # keep the best (lowest eval_loss) one alongside the last -- otherwise
     # there is no signal to pick a "best" epoch by, so only the final
     # weights are saved (previous behavior).
+    if not has_eval:
+        eval_strategy, eval_steps = "no", None
+    elif evals_per_epoch == 1:
+        eval_strategy, eval_steps = "epoch", None
+    else:
+        eval_strategy, eval_steps = "steps", 1 / (epochs * evals_per_epoch)
     training_args = SFTConfig(
         output_dir=str(run_root),
         num_train_epochs=epochs,
@@ -427,10 +446,13 @@ def train_sft(
         # never applied. Passed explicitly so the choice is visible. Full
         # sequence is the default because every RL parent was trained that
         # way, and the masked ablation (qwen3-4b-up4x-tok) scored lower.
-        completion_only_loss=True if mask_forced_scaffold else completion_only_loss,
+        completion_only_loss=True if pretokenize else completion_only_loss,
         logging_steps=10,
-        save_strategy="epoch" if has_eval else "no",
-        eval_strategy="epoch" if has_eval else "no",
+        # A float step count is a fraction of all training steps.
+        save_strategy=eval_strategy,
+        eval_strategy=eval_strategy,
+        save_steps=eval_steps,
+        eval_steps=eval_steps,
         save_total_limit=2 if has_eval else None,
         load_best_model_at_end=has_eval and not fsdp,
         metric_for_best_model="eval_loss" if has_eval else None,
@@ -717,6 +739,7 @@ def train_rl(
     max_ckpt_to_keep: int | None = None,
     data_name: str | None = None,
     models_name: str | None = None,
+    rl_method_name: str | None = None,
 ) -> Path:
     """
     Train RL model using verl (GRPO algorithm).
@@ -758,6 +781,7 @@ def train_rl(
         keep_state: Keep the last optimizer state checkpoint after training (default: False)
         data_name: Data directory name (default: task_name)
         models_name: Models directory name (default: data_name)
+        rl_method_name: Registered RL method to run instead of the method config's rl_method
 
     Returns:
         Path to trained model
@@ -776,7 +800,7 @@ def train_rl(
     method = None
     if method_name is not None:
         method = Method.load(method_name, task_name)
-    rl_method = method.rl_method if method is not None else None
+    rl_method = rl_method_name or (method.rl_method if method is not None else None)
     if rl_method:
         # A registered method's function holds these; a flag would silently lose to it.
         import inspect
@@ -956,10 +980,13 @@ def train_rl(
         run_id_str = run_id if run_id else "default"
         experiment_name = f"{method_str}-{run_id_str}"
 
-    # Get task's system message and assistant prefix for runtime template application
+    # Get task's system message and assistant prefix for runtime template application.
+    # A method that abstains before thinking has no prefix: its first token is the decision.
     task = get_task(task_name)
     system_message = getattr(task, "system_message", None)
     assistant_prefix = getattr(task, "assistant_prefix", None)
+    if method is not None and method.abstain == "before_think":
+        assistant_prefix = ""
 
     # Logger config
     logger_config = "['wandb','console']" if wandb else "['console']"
@@ -1092,9 +1119,11 @@ def train_rl(
         if system_message:
             escaped_system = system_message.replace('"', '\\"')
             cmd.append(f'+data.runtime_system_message="{escaped_system}"')
-        if assistant_prefix:
+        if assistant_prefix is not None:
             escaped_prefix = assistant_prefix.replace('"', '\\"')
             cmd.append(f'+data.runtime_assistant_prefix="{escaped_prefix}"')
+    if method is not None and method.abstain is not None:
+        cmd.append(f"+actor_rollout_ref.rollout.abstain={method.abstain}")
 
     # vLLM rollout (verl's default backend and default sync mode; the SGLang
     # backend and the async rollout modes were never used by any recorded run).

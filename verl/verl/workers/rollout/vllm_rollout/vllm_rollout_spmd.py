@@ -264,7 +264,7 @@ class vLLMRollout(BaseRollout):
         if custom_stop and isinstance(custom_stop, str):
             stop = custom_stop.split(",")
         else:
-            stop = ["</answer>", "</think>\n\n<abstain>"]
+            stop = ["</answer>", "<abstain>"]
 
         kwargs = dict(
                 n=1,
@@ -353,7 +353,7 @@ class vLLMRollout(BaseRollout):
         else:
             return self.regular_generate_sequences(prompts, **kwargs)
 
-    def agentic_loop(self, prompts, sampling_params, hint_list, **kwargs):
+    def agentic_loop(self, prompts, sampling_params, hint_list, is_validate=False, **kwargs):
         """Multi-turn hint rollout.
 
         The turn rules live in HintLoop; this only builds the sampling params
@@ -381,6 +381,7 @@ class vLLMRollout(BaseRollout):
             max_response_len=int(think_budget) if think_budget else self.config.response_length,
             answer_budget=int(self.config.get("answer_budget", 0) or 0),
             nested_request=self.nested_request,
+            decide_after_think=self.config.get("abstain") == "after_think",
         )
         continuous = bool(self.config.get("continuous_hints", False))
         if not getattr(self, "_logged_budgets", False):
@@ -395,7 +396,7 @@ class vLLMRollout(BaseRollout):
         turn_params = copy.deepcopy(sampling_params)
         turn_params.n = 1
         answer_params = copy.deepcopy(turn_params)
-        answer_params.stop = ["</answer>"]
+        answer_params.stop = ["</answer>", "<abstain>"] if config.decide_after_think else ["</answer>"]
         answer_params.include_stop_str_in_output = False
 
         loop = HintLoop(
@@ -405,12 +406,25 @@ class vLLMRollout(BaseRollout):
             log=print,
         )
         states = loop.make_states([list(ids) for ids in raw_prompt_ids], hint_list_dups)
+        # Self-abstention RL that must see every rollout commit (method_a_self v3);
+        # validation still lets the model choose.
+        if self.config.get("abstain_force_commit", False) and not is_validate:
+            loop.force_commit(states)
 
         if continuous:
             loop.run_continuous(states)
         else:
             loop.run_rounds(states)
         loop.force_answers(states)
+
+        # Self-abstention RL scores the commit branch (see HintLoop.abstain_branches).
+        branches = int(self.config.get("abstain_branches", 0) or 0)
+        if branches > 0 and not is_validate:
+            texts = loop.abstain_branches(states, self.config.get("abstain"), branches)
+            column = np.empty(len(texts), dtype=object)
+            for i, t in enumerate(texts):  # element-wise: equal-length lists would broadcast to 2-D
+                column[i] = t
+            prompts.non_tensor_batch["abstain_branches"] = column
 
         return states
 
@@ -506,7 +520,7 @@ class vLLMRollout(BaseRollout):
                                                     use_tqdm=False,
                                                 )"""
             #import debugpy; debugpy.breakpoint()
-            states = self.agentic_loop(prompts, self.sampling_params, hint_list=hint_list)
+            states = self.agentic_loop(prompts, self.sampling_params, hint_list=hint_list, is_validate=is_validate)
 
             response, document_mask = self.process_agentic_outputs(prompts, states, idx.device)
 

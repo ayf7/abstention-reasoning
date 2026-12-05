@@ -129,8 +129,12 @@ DEFAULT_STOP_STRINGS = ["</answer>"]
 _PLAIN_TAG_PATTERN = r"(</think>|<think>|<answer>|</answer>)"
 
 
-def _answer_scaffold(text: str) -> str | None:
+def _answer_scaffold(text: str, decide_after_think: bool = False) -> str | None:
     """Text to append so a truncated generation can open a valid <answer>.
+
+    With decide_after_think (the model may write <abstain> instead of <answer>),
+    the scaffold only closes </think>, with the newline the model writes after it
+    (HintLoop's AFTER_THINK), and the model chooses.
 
     This is HintLoop.answer_scaffold from verl with the hint grammar removed --
     the two must agree on what a rescuable truncation looks like, because RL
@@ -139,16 +143,16 @@ def _answer_scaffold(text: str) -> str | None:
     which case it stays truncated and is filtered out exactly as before.
     """
     tags = re.findall(_PLAIN_TAG_PATTERN, text)
-    i, n = 0, len(tags)
+    # Without an assistant prefix the model opens <think> itself.
+    i, n = (1 if tags[:1] == ["<think>"] else 0), len(tags)
     if i == n:
-        # Still inside the think block the prefix opened -- where nearly every
-        # truncation lands.
-        return "\n</think>\n\n<answer>"
+        # Still inside the think block -- where nearly every truncation lands.
+        return "\n</think>\n" if decide_after_think else "\n</think>\n\n<answer>"
     if tags[i] != "</think>":
         return None
     i += 1
     if i == n:
-        return "\n<answer>"  # think closed, answer not opened yet
+        return "\n" if decide_after_think else "\n<answer>"  # think closed, answer not opened yet
     if tags[i] == "<answer>":
         # Mid-answer: let it finish; the caller appends </answer>.
         return "" if i + 1 == n else None
@@ -175,8 +179,13 @@ class GenerationConfig:
     nested_request: bool = False  # Keep <request></request> inside the <think> block
     ban_hint_requests: bool = False  # Counterfactual eval: make asking for a hint
                                      # impossible, so the model has to answer alone
+    ban_abstain: bool = False  # Counterfactual eval: make <abstain> impossible, so the
+                               # model has to answer (its forced-commit pass rate)
     answer_budget: int = 0  # Tokens for a forced answer when a generation runs out
                             # of max_new_tokens mid-thought. 0 disables forcing.
+    abstain_after_think: bool = False  # The model may write <abstain> instead of <answer>
+                                       # after </think>, so forcing must not open <answer>
+                                       # there: a truncation gets </think> and then chooses.
     min_words_after_hint: int = 0  # Forced-hint generation: resample a turn that follows
                                    # a hint with fewer words than this. 0 disables.
 
@@ -203,10 +212,14 @@ class _SamplingParams:
         the time. What guarantees no hint is *served* is _request_tag_for,
         which makes the injection trigger unmatchable; this ban is the cheaper
         first layer that keeps the attempt rate near zero.
+
+        ban_abstain bans "<ab", which bans the token "ab" after a standalone "<": "<abstain>"
+        tokenises as "<", "ab", "st", "ain", ">", and nothing else the models write needs that pair.
         """
         from vllm import SamplingParams
-        if self.config.ban_hint_requests:
-            kwargs["bad_words"] = ["request"]
+        bad_words = (["request"] if self.config.ban_hint_requests else []) + (["<ab"] if self.config.ban_abstain else [])
+        if bad_words:
+            kwargs["bad_words"] = bad_words
         return SamplingParams(**kwargs)
 
 
@@ -346,7 +359,8 @@ class AsyncGenerator(_SamplingParams):
                 # With forcing, stop at </think> too: _force_answers opens <answer>
                 # there, so a teacher that would write its code in a markdown
                 # fence (malformed) answers in the tag instead.
-                stop=DEFAULT_STOP_STRINGS + (["</think>"] if self.config.answer_budget > 0 else []),
+                stop=DEFAULT_STOP_STRINGS + (["</think>"] if self.config.answer_budget > 0
+                                             and not self.config.abstain_after_think else []),
                 include_stop_str_in_output=True,
             )
 
@@ -424,9 +438,14 @@ class AsyncGenerator(_SamplingParams):
         for pi, samples in enumerate(results):
             for si, sample in enumerate(samples):
                 closed = sample.get("finish_reason") == "stop" and sample["text"].endswith("</think>")
-                if sample.get("finish_reason") != "length" and not closed:
+                # With <abstain> banned, a model trained to abstain often writes a lookalike
+                # (<ABSTAIN>, <stuck>) and stops; force an answer there too, or the
+                # counterfactual counts its abstentions as wrong answers.
+                escaped = (self.config.ban_abstain and sample.get("finish_reason") == "stop"
+                           and "<answer>" not in sample["text"])
+                if sample.get("finish_reason") != "length" and not closed and not escaped:
                     continue
-                scaffold = _answer_scaffold(sample["text"])
+                scaffold = _answer_scaffold(sample["text"], self.config.abstain_after_think and not self.config.ban_abstain)
                 if scaffold is None:
                     continue
                 targets.append((pi, si, scaffold))
@@ -440,7 +459,7 @@ class AsyncGenerator(_SamplingParams):
             max_tokens=self.config.answer_budget,
             n=1,
             seed=self.config.seed,
-            stop=["</answer>"],
+            stop=["</answer>", "<abstain>"] if self.config.abstain_after_think else ["</answer>"],
             include_stop_str_in_output=True,
         )
 
@@ -463,7 +482,7 @@ class AsyncGenerator(_SamplingParams):
             # The answer is cut (see classify_truncation) only if the budget ran
             # out; a model that ends on EOS without the tag just gets the tag.
             sample["answer_truncated"] = tail_reason == "length"
-            if not text.rstrip().endswith("</answer>"):
+            if not text.rstrip().endswith(("</answer>", "<abstain>")):
                 text += "</answer>"
             sample["text"] = text
             sample["token_count"] += tail_tokens

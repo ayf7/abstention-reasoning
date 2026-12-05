@@ -721,10 +721,10 @@ class LeetCodeTask(BaseTask):
 
     def filter_for_sft(self, examples: list[dict], include_wrong_valid_format: bool = False,
                        nested_request: bool = False) -> list[dict]:
-        """Correct examples; with nested_request, only those whose requests follow the inline grammar."""
+        """Correct and abstain examples; with nested_request, only those whose requests follow the inline grammar."""
         if include_wrong_valid_format:
             raise ValueError("leetcode SFT keeps correct examples only")
-        keep = [ex for ex in examples if ex.get("correct", False)]
+        keep = [ex for ex in examples if ex.get("correct", False) or ex.get("abstained", False)]
         if nested_request:
             keep = [ex for ex in keep if not _grammar.has_malformed_structure_nested(ex.get("generation", ""))]
         return keep
