@@ -18,6 +18,10 @@
 #   gpus=N                   data-parallel size for sft_generate and evaluate (default: 1)
 #   sft_base_data=NAME       data namespace of the baseline RL model train_sft starts from
 #                            (default: math_o1 for math, sql_conceptual for sql, else <data_name>)
+#   run_id=ID               SFT/input run ID (default: <model_short_name>).
+#                            For evaluate-only, the exact existing RL folder name.
+# New RL runs use MM_DD-method_b-<run_id>_quad-a<alpha>_b<base>;
+# evaluation in the same pipeline follows that dated run.
 # Environment (as in run_sft_data.sh MODE=hints): HINT_MIX (default 0:0.4,1:0.3,2:0.3),
 # MAX_HINTS (default 2, must match HINT_MIX's keys), SUFFIX (default hintmix).
 
@@ -27,6 +31,7 @@ PIPELINE="train_rl"
 GEN_MODEL=""
 GPUS=1
 SFT_BASE_DATA=""
+RUN_ID_OVERRIDE=""
 POSITIONAL=()
 for arg in "$@"; do
   case "${arg}" in
@@ -34,6 +39,7 @@ for arg in "$@"; do
     gen_model=*) GEN_MODEL="${arg#*=}" ;;
     gpus=*) GPUS="${arg#*=}" ;;
     sft_base_data=*) SFT_BASE_DATA="${arg#*=}" ;;
+    run_id=*) RUN_ID_OVERRIDE="${arg#*=}" ;;
     *=*) echo "Unknown option: ${arg}" >&2; exit 1 ;;
     *) POSITIONAL+=("${arg}") ;;
   esac
@@ -50,9 +56,10 @@ HF_MODEL="$3"
 DATA_NAME="$4"
 ALPHA="${7:-0.5}"
 BASE="${8:-0.1}"
-RUN_ID="${MODEL}"
+RUN_ID="${RUN_ID_OVERRIDE:-${MODEL}}"
 METHOD="method_b"
-RL_RUN_ID="${RUN_ID}_quad-a${ALPHA}_b${BASE}"
+RL_INPUT_RUN_ID="${RUN_ID}_quad-a${ALPHA}_b${BASE}"
+RL_RUN_ID="${RUN_ID_OVERRIDE:-${RL_INPUT_RUN_ID}}"
 
 STEPS=(create_prompts sft_generate train_sft train_rl evaluate)
 IFS=',' read -ra REQUESTED <<< "${PIPELINE}"
@@ -154,10 +161,12 @@ if wants train_sft; then
 fi
 
 if wants train_rl; then
+  RL_RUN_ID="$(date +%m_%d)-${METHOD}-${RL_INPUT_RUN_ID}"
   python -m pipeline train_rl \
     --task "${TASK}" \
     --method "${METHOD}" \
-    --run-id "${RL_RUN_ID}" \
+    --run-id "${RL_INPUT_RUN_ID}" \
+    --experiment-name "${RL_RUN_ID}" \
     --sft-model "models/${DATA_NAME}/method_b_sft/${RUN_ID}/model" \
     --data-name "${DATA_NAME}" \
     --overwrite \
