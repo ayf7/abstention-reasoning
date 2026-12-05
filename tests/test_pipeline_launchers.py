@@ -31,6 +31,7 @@ class PipelineLauncherTests(unittest.TestCase):
                 "method_ac": "run_pipeline_ac.sh",
                 "method_b": "run_pipeline_b.sh",
                 "method_b_abs": "run_pipeline_b_abs.sh",
+                "abstain_grpo": "run_pipeline_abstain_grpo.sh",
             }[method]
             result = subprocess.run(
                 [
@@ -210,3 +211,80 @@ class PipelineLauncherTests(unittest.TestCase):
                         evaluate[evaluate.index("--run-id") + 1],
                         f"12_05-method_b_abs-{model}",
                     )
+
+    def test_fixed_reward_pipeline_reuses_sft_and_selects_grpo(self):
+        for task in ("math", "countdown"):
+            for model in ("qwen2.5-3b", "qwen3-4b"):
+                with self.subTest(task=task, model=model):
+                    data_name = "math_o3" if task == "math" else task
+                    commands = self.launch(
+                        "abstain_grpo",
+                        "pipeline=create_prompts,sft_generate,train_sft,train_rl,evaluate",
+                        "gen_model=test/teacher", "gpus=2", "num_hints=3",
+                        task=task, model=model, all_commands=True,
+                    )
+                    self.assertEqual(len(commands), 10)
+                    prompts, generate = commands[0], commands[3]
+                    self.assertEqual(prompts[prompts.index("--method") + 1], "method_b_abs")
+                    self.assertEqual(prompts[prompts.index("--num-hints") + 1], "3")
+                    self.assertEqual(generate[generate.index("--model") + 1], "test/teacher")
+                    self.assertEqual(generate[generate.index("--data-parallel-size") + 1], "2")
+                    sft, rl, evaluate = commands[7:]
+                    self.assertEqual(
+                        sft[sft.index("--base-model") + 1],
+                        f"models/{data_name}/baseline_rl/{model}/model",
+                    )
+                    self.assertEqual(
+                        rl[rl.index("--sft-model") + 1],
+                        f"models/{data_name}/method_b_abs_sft/{model}/model",
+                    )
+                    self.assertEqual(rl[rl.index("--rl-method") + 1], "abstain_grpo")
+                    for override in (
+                        "+method.params.abstain_position_allowed=mid_think",
+                        "+method.params.abstain_score=0.5",
+                        "+method.params.format_score=0.0",
+                        "+method.params.forced_penalty=0.0",
+                    ):
+                        self.assertIn(override, rl)
+                    output_id = f"12_05-abstain_grpo-{model}_r0.5"
+                    self.assertEqual(rl[rl.index("--experiment-name") + 1], output_id)
+                    self.assertEqual(evaluate[evaluate.index("--run-id") + 1], output_id)
+                    self.assertEqual(evaluate[evaluate.index("--method") + 1], "method_b_abs")
+                    self.assertEqual(evaluate[evaluate.index("--data-parallel-size") + 1], "2")
+
+    def test_fixed_reward_sft_only_forwards_baseline_namespace(self):
+        for options, namespace in (((), "math_o3"), (("sft_base_data=other",), "other")):
+            with self.subTest(options=options):
+                commands = self.launch("abstain_grpo", *options, "pipeline=train_sft")
+                self.assertEqual(set(commands), {"train_sft"})
+                sft = commands["train_sft"]
+                self.assertEqual(
+                    sft[sft.index("--base-model") + 1],
+                    f"models/{namespace}/baseline_rl/qwen3-4b/model",
+                )
+
+    def test_fixed_reward_rl_only_uses_custom_score_and_existing_sft(self):
+        commands = self.launch(
+            "abstain_grpo", "abstain_score=0.3", "run_id=custom-sft",
+            "pipeline=train_rl,evaluate",
+        )
+        self.assertEqual(set(commands), {"train_rl", "evaluate"})
+        rl, evaluate = commands["train_rl"], commands["evaluate"]
+        self.assertIn("+method.params.abstain_score=0.3", rl)
+        self.assertEqual(
+            rl[rl.index("--sft-model") + 1],
+            "models/math_o3/method_b_abs_sft/custom-sft/model",
+        )
+        output_id = "12_04-abstain_grpo-custom-sft_r0.3"
+        self.assertEqual(rl[rl.index("--experiment-name") + 1], output_id)
+        self.assertEqual(evaluate[evaluate.index("--run-id") + 1], output_id)
+
+    def test_fixed_reward_evaluate_only_uses_exact_existing_run(self):
+        run_id = "12_01-abstain_grpo-qwen3-4b_r0.3"
+        commands = self.launch(
+            "abstain_grpo", f"run_id={run_id}", "pipeline=evaluate"
+        )
+        self.assertEqual(set(commands), {"evaluate"})
+        evaluate = commands["evaluate"]
+        self.assertEqual(evaluate[evaluate.index("--run-id") + 1], run_id)
+        self.assertEqual(evaluate[evaluate.index("--method") + 1], "method_b_abs")

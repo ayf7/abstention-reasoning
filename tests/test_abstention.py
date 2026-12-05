@@ -56,6 +56,17 @@ class AbstainRewardTests(unittest.TestCase):
         self.assertEqual((result["score"], result["abstained"]), (1.0, 0.0))
         self.assertEqual(set(result), set(self.score("x</think>\n<abstain>")))
 
+    def test_fixed_reward_mid_think_scores_match_simple_abstention(self):
+        for text, expected in (
+            ("think</think>\n<answer>3 + 1</answer>", 1.0),
+            ("think<abstain>", 0.3),
+            ("think</think>\n<answer>3 - 1</answer>", 0.0),
+            ("malformed", 0.0),
+        ):
+            with self.subTest(text=text):
+                result = self.score(text, allowed="mid_think", abstain_score=0.3, format_score=0.0)
+                self.assertEqual(result["score"], expected)
+
     def test_passthrough_scores_with_the_base_scorer_of_that_name(self):
         base = load_module("verl/recipe/countdown/reward_function.py", "countdown_reward_test")
         text = "think</think>\n<answer>3 + 1</answer>"
