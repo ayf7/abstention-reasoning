@@ -35,6 +35,9 @@ BASE=0.1
 # Steps for the run_pipeline_*.sh runners (comma-separated, run in pipeline order):
 # create_prompts, sft_generate, train_sft, train_rl, evaluate. Other runners ignore it.
 PIPELINE="train_rl"
+# Extra key=value options for the run_pipeline_*.sh runners, space-separated
+# (e.g. "sft_from=base gpus=1"). Leave empty for other runners.
+RUNNER_OPTS=""
 # Runner arguments: task, model, HF model, data name, backbone flag, K, alpha, base, SFT suffix., pipeline=<steps>.
 
 
@@ -67,7 +70,7 @@ for TASK in "${TASKS[@]}"; do
   for MODEL in "${MODELS[@]}"; do
     HF_MODEL="${MODEL_MAP[$MODEL]}"
     GPUS="${GPU_MAP[$MODEL]}"
-    sed "s|__TASK__|${TASK}|; s|__MODEL__|${MODEL}|; s|__HF_MODEL__|${HF_MODEL}|; s|__GPUS__|${GPUS}|; s|__DATA_NAME__|${DATA_NAME}|; s|__SUCCESS_UPDATE_BACKBONE__|${SUCCESS_UPDATE_BACKBONE}|; s|__COMPOSE_K__|${COMPOSE_K}|; s|__ALPHA__|${ALPHA}|; s|__BASE__|${BASE}|; s|__SFT_DATA_DESC__|${SFT_DATA_DESC}|; s|__RUN_TRAIN_SCRIPT__|${RUN_TRAIN_SCRIPT}|; s|__PIPELINE__|${PIPELINE}|" launch_scripts/submit_train_template.yaml \
+    sed "s|__TASK__|${TASK}|; s|__MODEL__|${MODEL}|; s|__HF_MODEL__|${HF_MODEL}|; s|__GPUS__|${GPUS}|; s|__DATA_NAME__|${DATA_NAME}|; s|__SUCCESS_UPDATE_BACKBONE__|${SUCCESS_UPDATE_BACKBONE}|; s|__COMPOSE_K__|${COMPOSE_K}|; s|__ALPHA__|${ALPHA}|; s|__BASE__|${BASE}|; s|__SFT_DATA_DESC__|${SFT_DATA_DESC}|; s|__RUN_TRAIN_SCRIPT__|${RUN_TRAIN_SCRIPT}|; s|__PIPELINE__|${PIPELINE}|; s|__RUNNER_OPTS__|${RUNNER_OPTS}|" launch_scripts/submit_train_template.yaml \
       | kubectl create -f -
   done
 done

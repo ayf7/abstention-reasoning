@@ -32,3 +32,4 @@ SCOPE.md
 .project_scope/
 reports/
 .*.partial/
+data-mover-password
