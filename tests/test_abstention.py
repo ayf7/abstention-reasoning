@@ -186,6 +186,53 @@ class SelfAbstentionDataTests(unittest.TestCase):
         self.assertEqual(output.name, "eval__method_ac__all_levels.json")
 
 
+class AbstainSftBuilderTests(unittest.TestCase):
+    def test_teacher_method_selection_keeps_abstentions_and_default_outputs(self):
+        builder = load_module("scripts/build_abstain_sft.py", "build_abstain_sft_test")
+        for selected in (None, ("method_b_abs",)):
+            with self.subTest(methods=selected), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                prompts_dir, output_dir = root / "prompts", root / "datasets"
+                prompt = [{"role": "user", "content": "Solve this."},
+                          {"role": "assistant", "content": "<think>"}]
+                records = [
+                    {
+                        "index": level, "source_index": 0, "hint_level": level,
+                        "prompt": prompt,
+                        "samples": [
+                            {"generation": "Try another approach.</think>\n<answer>0</answer>", "correct": False},
+                            {"generation": "Try this calculation.</think>\n<answer>0</answer>", "correct": False},
+                            {"generation": "Compute the sum.</think>\n<answer>4</answer>", "correct": True},
+                        ],
+                    }
+                    for level in (0, 1)
+                ]
+                teacher = root / "teacher.json"
+                save_json(teacher, records)
+                expected_methods = selected or builder.METHODS
+                for method in expected_methods:
+                    save_json(
+                        prompts_dir / f"sft_train__{method}.json",
+                        [{"source_index": 0, "hint_level": level, "prompt": prompt}
+                         for level in (0, 1)],
+                    )
+                args = ["build_abstain_sft", str(teacher), str(prompts_dir),
+                        str(output_dir), "--split", "sft_train"]
+                if selected:
+                    args += ["--methods", *selected]
+                with patch("sys.argv", args):
+                    builder.main()
+                self.assertEqual(
+                    {path.name for path in output_dir.glob("*.json")},
+                    {f"sft_train__{method}.json" for method in expected_methods},
+                )
+                rows = load_json(output_dir / "sft_train__method_b_abs.json")
+                self.assertEqual([row["abstained"] for row in rows], [True, False])
+                self.assertTrue(rows[0]["generation"].endswith("<abstain>"))
+                self.assertNotIn("</think>", rows[0]["generation"])
+                self.assertTrue(rows[1]["correct"])
+
+
 class SelfAbstentionLaunchTests(unittest.TestCase):
     def setUp(self):
         temp_dir = tempfile.TemporaryDirectory()

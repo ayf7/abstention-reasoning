@@ -105,11 +105,12 @@ def abstain_example(record: dict, method: str, rng: random.Random, paragraph: bo
     return {**record, "generation": gen}
 
 
-def build(records: list[dict], prompts: dict[str, dict], seed: int) -> tuple[dict[str, list[dict]], Counter]:
+def build(records: list[dict], prompts: dict[str, dict], seed: int,
+          methods: tuple[str, ...] = METHODS) -> tuple[dict[str, list[dict]], Counter]:
     """prompts[method][(source_index, hint_level)] is that method's prompt for the record."""
     top_level = max(r["hint_level"] for r in records)
     rng = random.Random(seed)
-    out, stats = {m: [] for m in METHODS}, Counter()
+    out, stats = {m: [] for m in methods}, Counter()
     for record in records:
         chosen = pick(record, top_level, rng)
         if chosen is None:
@@ -120,7 +121,7 @@ def build(records: list[dict], prompts: dict[str, dict], seed: int) -> tuple[dic
         base.update({k: v for k, v in sample.items() if k != "generation"},
                     generation=sample["generation"], correct=not abstain, abstained=abstain)
         stats[f"L{record['hint_level']}_{'abstain' if abstain else 'correct'}"] += 1
-        for m in METHODS:
+        for m in methods:
             ex = with_prompt(base, prompts[m][record["source_index"], record["hint_level"]])
             out[m].append(abstain_example(ex, m, rng) if abstain else ex)
     return out, stats
@@ -228,10 +229,12 @@ def main():
     ap.add_argument("--suffix", default="", help="appended to the output names, e.g. __student")
     ap.add_argument("--rule", choices=("hint_chain", "half"), default="hint_chain",
                     help="--labels student: the hint-chain rule (v3 recipes) or pass rate < 0.5 (abstain_grpo)")
-    ap.add_argument("--methods", nargs="+", default=("method_a_self", "method_c_self"),
-                    help="--labels student: methods to build")
+    ap.add_argument("--methods", nargs="+",
+                    help="Methods to build (default: all for teacher labels; method_a_self and method_c_self for student labels)")
     args = ap.parse_args()
-    methods = METHODS if args.labels == "teacher" else tuple(args.methods)
+    methods = tuple(args.methods) if args.methods else (
+        METHODS if args.labels == "teacher" else ("method_a_self", "method_c_self")
+    )
     def prompts_file(m: str) -> Path:
         # Self-abstention prompts already cover every level (whole chains); __all_levels
         # is what create_prompts --all-hint-levels writes.
@@ -241,7 +244,7 @@ def main():
     prompts = {m: {(r["source_index"], r["hint_level"]): r["prompt"] for r in load_json(prompts_file(m))}
                for m in methods}
     if args.labels == "teacher":
-        out, stats = build(load_json(args.teacher), prompts, args.seed)
+        out, stats = build(load_json(args.teacher), prompts, args.seed, methods=methods)
     elif args.rule == "half":
         out, stats = build_half(load_json(args.teacher), prompts, methods, args.seed)
     else:
