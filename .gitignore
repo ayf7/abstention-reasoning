@@ -33,3 +33,9 @@ SCOPE.md
 reports/
 .*.partial/
 data-mover-password
+
+# Datasets: only the data names listed below are tracked. Older ones stay on
+# disk (and on the remote) as untracked archives.
+data/*
+!data/countdown_o2/
+!data/math_o2/
