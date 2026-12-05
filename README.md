@@ -209,8 +209,8 @@ retains its individual `solver_sample`. Inputs must include `samples` and their
 boolean `correct` flags (`evaluate --num-samples 10` or `--run-solver`), not
 older aggregates that kept only one representative rollout.
 
-Method AC's default RL training/validation partitions are `rl_gen_train` and
-`rl_gen_val`. For a new Method A predictor, use `--run-solver --solver-method
+Method AC's default RL training/validation partitions are `rl_train` and
+`rl_val`. For a new Method A predictor, use `--run-solver --solver-method
 hint_reference --solver-run-id <ac-run-id> --solver-split rl_ver_train` (and
 `rl_ver_val` for validation), with the matching `--task` and `--data-name`.
 Pass an explicit `--output` for each SFT dataset, then use `train_sft --method

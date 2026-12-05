@@ -104,7 +104,6 @@ RUN_ID_RL="${RUN_ID_RL:-${RUN_ID_SFT}}"
 echo "=== ${METHOD} pipeline: ${PIPELINE} | task=${TASK} data=${DATA_NAME} model=${MODEL} (${HF_MODEL})"
 
 if wants create_prompts; then
-  # Covers the rl_gen_train/rl_gen_val splits that hint_reference's RL run trains on.
   python -m pipeline create_prompts --task "${TASK}" --method "${METHOD}" --split all \
     --num-hints "${NUM_HINTS}" --data-name "${DATA_NAME}"
 fi
