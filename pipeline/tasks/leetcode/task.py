@@ -41,7 +41,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from pipeline.core.utils import extract_answer
-from pipeline.tasks.leetcode import limit_tests
+from pipeline.tasks.leetcode import limit_tests, test_store
 from pipeline.tasks.leetcode.statement import html_to_text, repair_statement
 from pipeline.tasks.leetcode.verifier import service
 from pipeline.tasks.leetcode.verifier.verifier import PASS
@@ -140,7 +140,7 @@ def extract_code(generation: str) -> str | None:
 def is_label(ground_truth: dict) -> bool:
     """True for a method_a/method_c verifier row, whose ground truth is a 0/1
     label ({"correct": label}) rather than a problem's tests."""
-    return "correct" in ground_truth and "tests" not in ground_truth
+    return "correct" in ground_truth and "tests" not in ground_truth and "tests_ref" not in ground_truth
 
 
 def predicted_label(generation: str) -> int | None:
@@ -197,7 +197,9 @@ def spec_of(gt: dict) -> dict:
     Lists are rebuilt because rows read back from parquet hold numpy arrays.
     Rows built before stdio support carry no mode and are function calls.
     `test_entry`, where present, wraps `entry` for checking answers; timing runs call `entry`.
+    A ground truth from create_prompts holds a `tests_ref` (see test_store) in place of the spec.
     """
+    gt = test_store.resolve(gt)
     return {"mode": gt.get("mode", "call"), "checker": gt.get("checker", "value"),
             "setup": gt["setup"], "entry": gt.get("test_entry", gt["entry"]), "gold": gt["gold"],
             "tests": [str(t) for t in gt["tests"]], "expected": [str(e) for e in gt["expected"]]}
@@ -625,6 +627,9 @@ class LeetCodeTask(BaseTask):
             # sys_2_continue: request k is answered with step k alone.
             gt["hint_exprs"] = [self._hint_step(hints, k) for k in range(1, len(hints) + 1)]
         return gt
+
+    def store_ground_truth(self, ground_truth: dict, primitive: dict, data_name: str) -> dict:
+        return test_store.store(ground_truth, data_name, primitive["index"])
 
     # --- prompting ---
 

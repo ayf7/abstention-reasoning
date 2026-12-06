@@ -165,6 +165,12 @@ class BaseTask:
         """
         return {k: v for k, v in primitive.items() if k != "index"}
 
+    def store_ground_truth(self, ground_truth: dict, primitive: dict, data_name: str) -> dict:
+        """The ground truth as create_prompts writes it into records. A task whose
+        ground truth is bulky (leetcode's tests) stores it once under
+        data/<data_name>/ and returns a reference to it instead."""
+        return ground_truth
+
     def compute_metrics(self, results: list[dict]) -> dict:
         """
         Compute aggregate metrics from evaluation results.

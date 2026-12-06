@@ -80,6 +80,31 @@ class LeetCodeDataTests(unittest.TestCase):
                     if method_name == "sys_2_continue":
                         self.assertEqual(len(records[0]["ground_truth"]["hint_exprs"]), 3)
 
+    def test_prompts_reference_tests_stored_once_per_problem(self):
+        from pipeline.tasks.leetcode import test_store
+        from pipeline.tasks.leetcode.task import spec_of
+
+        row = problem()
+        save_json(self.root / "leetcode_o3/problems/rl_val.json", [row])
+        create_prompts("leetcode", "hint_reference", split_name="rl_val", num_hints=3, data_name="leetcode_o3")
+        output = create_prompts("leetcode", "hint_reference", split_name="rl_val", num_hints=3,
+                                data_name="leetcode_o3", force_json=True)
+        stored = list((self.root / "leetcode_o3/tests").iterdir())
+        self.assertEqual([p.name for p in stored], ["7.json"])
+        for gt in [r["ground_truth"] for r in load_json(output)]:
+            self.assertNotIn("tests", gt)
+            self.assertEqual(spec_of(gt), spec_of(get_task("leetcode").get_ground_truth(row)))
+        stale = gt
+
+        # Rebuilt primitives rewrite the file; a record built from the old ones then fails loudly.
+        save_json(self.root / "leetcode_o3/problems/rl_val.json", [{**row, "tests": ["1"], "expected": ["2"]}])
+        fresh = load_json(create_prompts("leetcode", "hint_reference", split_name="rl_val", num_hints=3,
+                                         data_name="leetcode_o3", force_json=True))[0]["ground_truth"]
+        self.assertEqual(spec_of(fresh)["tests"], ["1"])
+        test_store._load.cache_clear()
+        with self.assertRaisesRegex(ValueError, "rerun create_prompts"):
+            spec_of(stale)
+
     def test_predictor_data_uses_original_problem_for_both_a_and_c(self):
         row = problem()
         save_json(
@@ -184,6 +209,18 @@ class LeetCodeIntegrationTests(unittest.TestCase):
             launch.return_value.terminate.assert_called_once()
             launch.return_value.wait.assert_called_once()
             self.assertFalse(Path(env["VERIFIER_SOCKET"]).parent.exists())
+
+    def test_concurrent_first_calls_start_one_private_service(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        env = {k: v for k, v in os.environ.items() if k != service.SOCKET_ENV}
+        with patch.dict(os.environ, env, clear=True), patch.object(service, "_default_client", None), \
+             patch.object(service, "launch", side_effect=lambda *a: __import__("time").sleep(0.2)) as launch, \
+             patch.object(service, "VerifierClient"), patch("atexit.register"):
+            with ThreadPoolExecutor(8) as pool:
+                clients = list(pool.map(lambda _: service.default_client(), range(8)))
+        self.assertEqual(launch.call_count, 1)
+        self.assertEqual(len({id(c) for c in clients}), 1)
 
     def test_evaluation_batches_code_checks_and_retains_sample_order(self):
         task = get_task("leetcode")

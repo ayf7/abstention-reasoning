@@ -336,6 +336,9 @@ class VerifierClient:
 
 
 _default_client: VerifierClient | None = None
+# generate/evaluate score from a thread pool; without the lock each first caller started its
+# own service on the same cores, and the contention skewed the CPU-time gate.
+_default_client_lock = threading.Lock()
 
 
 def default_client() -> VerifierClient:
@@ -346,16 +349,17 @@ def default_client() -> VerifierClient:
     `evaluate` and ad-hoc checks.
     """
     global _default_client
-    if _default_client is None:
-        if SOCKET_ENV not in os.environ:
-            import atexit
-            import tempfile
-            address = os.path.join(tempfile.mkdtemp(prefix="verifier-"), "v.sock")
-            proc = launch(physical_cores(), address)
-            atexit.register(lambda: (proc.terminate(), proc.wait()))
-            os.environ[SOCKET_ENV] = address
-        _default_client = VerifierClient()
-    return _default_client
+    with _default_client_lock:
+        if _default_client is None:
+            if SOCKET_ENV not in os.environ:
+                import atexit
+                import tempfile
+                address = os.path.join(tempfile.mkdtemp(prefix="verifier-"), "v.sock")
+                proc = launch(physical_cores(), address)
+                atexit.register(lambda: (proc.terminate(), proc.wait()))
+                os.environ[SOCKET_ENV] = address
+            _default_client = VerifierClient()
+        return _default_client
 
 
 def launch(cpus: list[int], address: str, startup_timeout_s: float = 120, **pool_kwargs) -> subprocess.Popen:

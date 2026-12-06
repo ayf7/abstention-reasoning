@@ -466,7 +466,7 @@ def _create_prompts_single(
             else:
                 enriched_primitive = primitive
 
-        ground_truth = task.get_ground_truth(primitive)
+        ground_truth = task.store_ground_truth(task.get_ground_truth(primitive), primitive, data_name)
 
         for i, hint_level in enumerate(hint_levels):
             hint_sequence = (
