@@ -15,6 +15,7 @@ Each row, in every split, is:
 Codex replies are cached under data/.codex_replies by problem index; without
 --allow-codex a missing reply is an error, so a rebuild costs nothing. Formatted
 prompts are not built; run create_prompts --data-name leetcode_o3 afterwards.
+Partition files reference tests/ (see pipeline/tasks/leetcode/test_store.py).
 """
 
 import argparse
@@ -30,7 +31,7 @@ from pathlib import Path
 from pipeline.core import codex
 from pipeline.core.io import load_json, save_json
 from pipeline.core.method import DATA_ROOT
-from pipeline.tasks.leetcode import limit_tests
+from pipeline.tasks.leetcode import limit_tests, test_store
 from pipeline.tasks.leetcode.task import spec_of
 from pipeline.tasks.leetcode.verifier import service
 
@@ -905,13 +906,14 @@ def main():
         out = []
         for p in load_json(args.src / f"{split}.json"):
             i = p["index"]
-            p = standalone(p)
+            p = standalone(test_store.hydrate_row(p))
             p = limit_tests.append(p, added) if i in added else p
             p = fix_exponents({**p, "complexity": complexity[str(i)]})
             out.append(with_ladder({**p, **tests.get(i, {})}, ladders[str(i)]))
         save_json(args.dst / "problems" / f"{split}.json", out)
         print(f"{args.dst}/problems/{split}.json: {len(out)}", flush=True)
         del out
+    test_store.strip_partitions(args.dst / "problems")
 
 
 if __name__ == "__main__":

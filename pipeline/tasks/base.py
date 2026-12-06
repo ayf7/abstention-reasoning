@@ -171,6 +171,11 @@ class BaseTask:
         data/<data_name>/ and returns a reference to it instead."""
         return ground_truth
 
+    def partition_rows(self, rows: list[dict], data_name: str) -> list[dict]:
+        """The rows create_partitions writes to a partition file (leetcode swaps
+        each problem's tests for a reference to data/<data_name>/tests/)."""
+        return rows
+
     def compute_metrics(self, results: list[dict]) -> dict:
         """
         Compute aggregate metrics from evaluation results.

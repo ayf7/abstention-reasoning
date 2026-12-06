@@ -123,7 +123,7 @@ def create_partitions(
                 print(f"  {split:<10} skipped: no SPLITS ratio and no partition file at {path}")
             continue
         indices = set(task.get_split_indices(len(primitives), split, seed, primitives))
-        rows = [p for p in primitives if p["index"] in indices]
+        rows = task.partition_rows([p for p in primitives if p["index"] in indices], data_name)
         path = (output_dir / f"{split}.json") if output_dir else partition_path(data_name, split)
         save_json(path, rows)
         print(f"  {split:<10} {len(rows):>6} problems -> {path}")

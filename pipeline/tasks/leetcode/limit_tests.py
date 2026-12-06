@@ -947,6 +947,7 @@ def report(why: Counter, gold_s: list[float]) -> None:
 def main() -> None:
     from pathlib import Path
     from pipeline.core.io import save_json
+    from pipeline.tasks.leetcode import test_store
 
     ap = argparse.ArgumentParser(description="Append generated limit tests to a corpus's problem files")
     ap.add_argument("problems_dir", help="holds primitives.json and the partition files")
@@ -956,14 +957,18 @@ def main() -> None:
     problems = [_strip(p) for p in json.load(open(Path(a.problems_dir) / "primitives.json"))]
     added, why, gold_s = generate(problems)
 
-    text = {p["index"]: p["problem"] for p in problems}
+    by_index = {p["index"]: append(p, added) if p["index"] in added else p for p in problems}
+    data_name = Path(a.problems_dir).resolve().parent.name
     for f in files:
         rows = problems if f.name == "primitives.json" else json.load(open(f))
-        for r in rows:
+        for i, r in enumerate(rows):
             if r["index"] not in added:
                 continue
-            assert r["problem"] == text[r["index"]], f"{f.name}: index {r['index']} differs from primitives.json"
-            append(r, added)
+            assert r["problem"] == by_index[r["index"]]["problem"], f"{f.name}: index {r['index']} differs from primitives.json"
+            if "tests_ref" in r:  # tests live in tests/; rewrite them from the patched primitive
+                rows[i] = test_store.strip_row(by_index[r["index"]], data_name)
+            elif rows is not problems:
+                append(r, added)
         save_json(f, rows)
         print(f"{f}: {sum(r['index'] in added for r in rows)} problems patched", flush=True)
     report(why, gold_s)

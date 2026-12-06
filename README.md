@@ -457,7 +457,9 @@ plain code inside `<answer>...</answer>`; fenced code inside the tags is also
 accepted. Correctness requires passing the tests and the gold-calibrated CPU
 time gate. Fixed-hint methods use the dataset's `hint_steps` ladder.
 `create_prompts` stores each problem's tests once in `data/<DATA_NAME>/tests/`
-(or `LEETCODE_TESTS_PATH`); prompt records keep only a reference.
+(or `LEETCODE_TESTS_PATH`); prompt records and the `problems/<split>.json` partition
+files keep only a reference. Convert existing partition files with
+`python -m pipeline.tasks.leetcode.strip_tests data/<DATA_NAME>/problems`.
 
 The verifier runs in separate Linux worker processes using Landlock, seccomp,
 and resource limits. RL starts it on reserved CPU cores (`VERIFIER_WORKERS`,

@@ -105,6 +105,32 @@ class LeetCodeDataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rerun create_prompts"):
             spec_of(stale)
 
+    def test_partition_files_reference_tests_and_format_like_full_rows(self):
+        from pipeline.commands import create_partitions
+        from pipeline.tasks.leetcode.test_store import hydrate_row, strip_partitions
+
+        rows = [problem(index=i) for i in range(3)]
+        problems = self.root / "leetcode_o3/problems"
+        save_json(problems / "primitives.json", rows)
+        save_json(problems / "rl_val.json", rows[:1])
+        full = load_json(create_prompts("leetcode", "hint_reference", split_name="rl_val", num_hints=3,
+                                        data_name="leetcode_o3", force_json=True))
+
+        strip_partitions(problems)
+        strip_partitions(problems)  # already converted: a no-op
+        stripped = load_json(problems / "rl_val.json")[0]
+        self.assertNotIn("tests", stripped)
+        self.assertEqual(hydrate_row(stripped), rows[0])
+        self.assertIn("tests", load_json(problems / "primitives.json")[0])
+        again = load_json(create_prompts("leetcode", "hint_reference", split_name="rl_val", num_hints=3,
+                                         data_name="leetcode_o3", force_json=True))
+        self.assertEqual(again, full)
+
+        with patch.object(LeetCodeTask, "SPLITS", {"rl_val": 2, "eval": None}):
+            written = create_partitions("leetcode", data_name="leetcode_o3")
+        self.assertTrue(all("tests_ref" in r for split in written for r in load_json(written[split])))
+        self.assertEqual(len(list((self.root / "leetcode_o3/tests").iterdir())), 3)
+
     def test_predictor_data_uses_original_problem_for_both_a_and_c(self):
         row = problem()
         save_json(

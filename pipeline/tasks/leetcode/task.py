@@ -620,9 +620,11 @@ class LeetCodeTask(BaseTask):
         return pool[start:start + self.SPLITS[split]]
 
     def get_ground_truth(self, primitive: dict) -> dict:
-        gt = {k: primitive[k] for k in ("task_id", "variant", "setup", "entry", "tests", "expected", "gold")}
-        gt = {**gt, "mode": primitive.get("mode", "call"), "checker": primitive.get("checker", "value"),
-              "test_entry": primitive.get("test_entry", primitive["entry"])}
+        gt = {"task_id": primitive["task_id"], "variant": primitive["variant"]}
+        if "tests_ref" in primitive and "tests" not in primitive:  # a partition row; spec in tests/ (see test_store)
+            gt["tests_ref"] = primitive["tests_ref"]
+        else:
+            gt.update(test_store.spec_from_row(primitive))
         if hints := self.get_hints(primitive):
             # sys_2_continue: request k is answered with step k alone.
             gt["hint_exprs"] = [self._hint_step(hints, k) for k in range(1, len(hints) + 1)]
@@ -630,6 +632,9 @@ class LeetCodeTask(BaseTask):
 
     def store_ground_truth(self, ground_truth: dict, primitive: dict, data_name: str) -> dict:
         return test_store.store(ground_truth, data_name, primitive["index"])
+
+    def partition_rows(self, rows: list[dict], data_name: str) -> list[dict]:
+        return [test_store.strip_row(r, data_name) for r in rows]
 
     # --- prompting ---
 
