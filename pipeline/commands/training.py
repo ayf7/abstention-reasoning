@@ -25,11 +25,17 @@ def _model_project_tag(model_path: str) -> str:
         ".../sft/qwen2.5-1.5b/best"   -> "qwen2.5-1.5b"
         ".../sft/qwen3-4b/last/model" -> "qwen3-4b"
         ".../rl/default/model"         -> "default"
+        ".../sft/12_05-hint_reference-qwen3-4b/best" -> "qwen3-4b"
     """
     parts = model_path.rstrip("/").split("/")
     while len(parts) > 1 and parts[-1] in {"model", "best", "last"}:
         parts.pop()
     name = _get_model_short_name("/".join(parts))
+    # Launcher run ids are "{MM_DD}-{method}-{model}"; keep the model's "family-size" pair.
+    tokens = name.split("-")
+    for i, token in enumerate(tokens[1:], 1):
+        if re.fullmatch(r"\d+(\.\d+)?b", token) and re.search(r"[a-z]", tokens[i - 1]):
+            return f"{tokens[i - 1]}-{token}"
     # Truncate after model size indicator (e.g., "qwen3-4b-up4x" -> "qwen3-4b")
     match = re.match(r'(.*?\d+\.?\d*b)', name, re.IGNORECASE)
     return match.group(1) if match else name

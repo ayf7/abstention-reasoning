@@ -143,6 +143,8 @@ class MethodETrainingConfigTests(unittest.TestCase):
             ("models/math/method_ac_sft/qwen3-4b-up4x/last/model", "qwen3-4b"),
             ("models/math/method_ac_sft/qwen3-4b-up4x/last", "qwen3-4b"),
             ("/path/to/my-model", "my-model"),
+            ("models/countdown_o2/no_hint_reference/sft/12_05-no_hint_reference-qwen3-4b/model", "qwen3-4b"),
+            ("models/math_o2/hint_reference/sft/12_05-hint_reference-qwen2.5-1.5b/best", "qwen2.5-1.5b"),
         ):
             with self.subTest(path=path):
                 self.assertEqual(_model_project_tag(path), expected)
