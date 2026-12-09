@@ -92,7 +92,7 @@ class PipelineLauncherTests(unittest.TestCase):
             with self.subTest(method=method):
                 run_id = f"12_05-{method}-qwen3-4b"
                 args = self.launch(
-                    method, f"run_id={run_id}", "pipeline=evaluate"
+                    method, f"RUN_ID_RL={run_id}", "pipeline=evaluate"
                 )["evaluate"]
                 self.assertEqual(args[:3], ["-m", "pipeline", "evaluate"])
                 self.assertEqual(args[args.index("--run-id") + 1], run_id)
@@ -117,10 +117,11 @@ class PipelineLauncherTests(unittest.TestCase):
                     f"models/math_o3/{method}_sft/{run_id}/model",
                 )
 
-    def test_hint_reference_rl_run_id_defaults_to_sft_run_id(self):
+    def test_hint_reference_rl_run_id_defaults_to_today(self):
         dated = "12_04-hint_reference-qwen3-4b"
         for extra, sft_id, rl_id in (
             ((), dated, dated),
+            (("RUN_ID_SFT=11_20-hint_reference-qwen3-4b",), "11_20-hint_reference-qwen3-4b", dated),
             (("RUN_ID_SFT=custom-sft", "RUN_ID_RL=custom-rl"), "custom-sft", "custom-rl"),
         ):
             with self.subTest(extra=extra):
@@ -142,11 +143,12 @@ class PipelineLauncherTests(unittest.TestCase):
                 self.assertEqual(rl_args[rl_args.index("--experiment-name") + 1], rl_id)
                 self.assertEqual(eval_args[eval_args.index("--run-id") + 1], rl_id)
 
-    def test_no_hint_reference_rl_run_id_defaults_to_sft_run_id(self):
+    def test_no_hint_reference_rl_run_id_defaults_to_today(self):
         dated = "12_04-no_hint_reference-qwen3-4b"
         for extra, sft_id, rl_id in (
             ((), dated, dated),
-            (("RUN_ID_SFT=custom-sft",), "custom-sft", "custom-sft"),
+            (("RUN_ID_SFT=11_20-no_hint_reference-qwen3-4b",),
+             "11_20-no_hint_reference-qwen3-4b", dated),
             (("RUN_ID_RL=custom-rl",), dated, "custom-rl"),
             (("RUN_ID_SFT=custom-sft", "RUN_ID_RL=custom-rl"), "custom-sft", "custom-rl"),
         ):

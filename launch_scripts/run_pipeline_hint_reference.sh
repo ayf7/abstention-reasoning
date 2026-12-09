@@ -20,7 +20,8 @@
 #   RUN_ID_SFT=ID            SFT run folder and wandb name that train_sft writes and train_rl
 #                            starts from (default: MM_DD-hint_reference-<MODEL>, today's date).
 #   RUN_ID_RL=ID             RL run folder and wandb name that train_rl writes and evaluate
-#                            reads (default: RUN_ID_SFT).
+#                            reads (default: MM_DD-hint_reference-<MODEL>, today's date,
+#                            independent of RUN_ID_SFT).
 # For train_rl alone, pass RUN_ID_SFT unless the SFT run is from today; for evaluate
 # alone, pass RUN_ID_RL with the existing RL folder name.
 # Runs from before the rename are read from models/<data_name>/method_ac_{sft,rl}/.
@@ -28,7 +29,7 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 
-usage() { sed -n '2,26p' "$0" >&2; exit 1; }
+usage() { sed -n '2,27p' "$0" >&2; exit 1; }
 
 TASK=""
 MODEL=""
@@ -98,8 +99,9 @@ if [[ "${MODEL,,}" == *qwen3* ]]; then
   STRIP_THINK="--strip-think-tokens"
 fi
 
-RUN_ID_SFT="${RUN_ID_SFT:-$(date +%m_%d)-${METHOD}-${MODEL}}"
-RUN_ID_RL="${RUN_ID_RL:-${RUN_ID_SFT}}"
+TODAY="$(date +%m_%d)"
+RUN_ID_SFT="${RUN_ID_SFT:-${TODAY}-${METHOD}-${MODEL}}"
+RUN_ID_RL="${RUN_ID_RL:-${TODAY}-${METHOD}-${MODEL}}"
 
 echo "=== ${METHOD} pipeline: ${PIPELINE} | task=${TASK} data=${DATA_NAME} model=${MODEL} (${HF_MODEL})"
 

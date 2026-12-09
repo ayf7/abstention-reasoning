@@ -18,7 +18,8 @@
 #   RUN_ID_SFT=ID            SFT run folder that train_sft writes and train_rl starts from
 #                            (default: MM_DD-no_hint_reference-<MODEL>, today's date).
 #   RUN_ID_RL=ID             RL run folder that train_rl writes and evaluate reads
-#                            (default: RUN_ID_SFT).
+#                            (default: MM_DD-no_hint_reference-<MODEL>, today's date,
+#                            independent of RUN_ID_SFT).
 # For train_rl alone, pass RUN_ID_SFT unless the SFT run is from today; for evaluate
 # alone, pass RUN_ID_RL with the existing RL folder name.
 # Runs from before the rename are read from models/<data_name>/baseline_{sft,rl}/.
@@ -65,8 +66,9 @@ for required in TASK MODEL HF_MODEL DATA_NAME; do
 done
 
 METHOD="no_hint_reference"
-RUN_ID_SFT="${RUN_ID_SFT:-$(date +%m_%d)-${METHOD}-${MODEL}}"
-RUN_ID_RL="${RUN_ID_RL:-${RUN_ID_SFT}}"
+TODAY="$(date +%m_%d)"
+RUN_ID_SFT="${RUN_ID_SFT:-${TODAY}-${METHOD}-${MODEL}}"
+RUN_ID_RL="${RUN_ID_RL:-${TODAY}-${METHOD}-${MODEL}}"
 
 STEPS=(create_prompts sft_generate train_sft train_rl evaluate)
 IFS=',' read -ra REQUESTED <<< "${PIPELINE}"
