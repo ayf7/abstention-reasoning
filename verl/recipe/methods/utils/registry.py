@@ -54,15 +54,16 @@ FROM_CONFIG = {
 }
 
 
-def register_rl_method(name: str, reward_kwargs: tuple[str, ...] = ()):
-    """Register `fn(trainer, **params)` as RL method `name`; `reward_kwargs` are params passed to the reward function."""
+def register_rl_method(name: str, reward_kwargs: tuple[str, ...] = (), derive=None):
+    """Register `fn(trainer, **params)` as RL method `name`; `reward_kwargs` are params passed to the reward function.
+    `derive(params, config)` returns {config key: value} written after the params (values computed from several)."""
     def wrap(fn):
         if name in REGISTRY:
             raise ValueError(f"RL method {name!r} is registered twice")
         params = inspect.signature(fn).parameters
         if missing := [k for k in reward_kwargs if k not in params]:
             raise ValueError(f"{name}: reward_kwargs {missing} are not parameters of {fn.__name__}")
-        REGISTRY[name] = (fn, tuple(reward_kwargs))
+        REGISTRY[name] = (fn, tuple(reward_kwargs), derive)
         return fn
     return wrap
 
@@ -79,7 +80,7 @@ def apply(config) -> tuple:
             config.method.name = name
     if name not in REGISTRY:
         raise ValueError(f"unknown RL method {name!r}; registered: {sorted(REGISTRY)}")
-    fn, reward_kwargs = REGISTRY[name]
+    fn, reward_kwargs, derive = REGISTRY[name]
     signature = {k: p for k, p in inspect.signature(fn).parameters.items() if k != "trainer"}
     given = dict(config.method.get("params") or {})
     if unknown := sorted(set(given) - set(signature)):
@@ -94,8 +95,27 @@ def apply(config) -> tuple:
                 _set(config, key, v)
             if k in reward_kwargs:
                 _set(config, f"custom_reward_function.reward_kwargs.{k}", v)
+        for key, v in (derive(params, config) if derive else {}).items():
+            _set(config, key, v)
         config.method.params = params  # what ran, in the logged config
+        _fit_context(config)
     return fn, params
+
+
+def _fit_context(config) -> None:
+    """Raise vLLM's context, its batched-token cap and the actor's per-GPU token cap to hold
+    prompt + response when a method's lengths outgrow them; never lowers any of them."""
+    prompt = OmegaConf.select(config, "data.max_prompt_length", default=None)
+    response = OmegaConf.select(config, "data.max_response_length", default=None)
+    model_len = OmegaConf.select(config, "actor_rollout_ref.rollout.max_model_len", default=None)
+    if prompt is None or response is None or model_len is None:
+        return
+    model_len = max(int(model_len), int(prompt) + int(response))
+    _set(config, "actor_rollout_ref.rollout.max_model_len", model_len)
+    for key in ("actor_rollout_ref.rollout.max_num_batched_tokens", "actor_rollout_ref.actor.ppo_max_token_len_per_gpu"):
+        cap = OmegaConf.select(config, key, default=None)
+        if cap is not None and int(cap) < model_len:
+            _set(config, key, model_len)
 
 
 def _from_config(config, param: str, default):

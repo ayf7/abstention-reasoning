@@ -89,6 +89,37 @@ class AbstainRewardTests(unittest.TestCase):
         self.assertEqual(set(both), set(abstained))
 
 
+class MalformedRewardTests(unittest.TestCase):
+    def test_math_and_countdown_report_malformed_and_hints_alike(self):
+        math = load_module("verl/recipe/math/reward_function.py", "math_reward_malformed_test")
+        countdown = load_module("verl/recipe/countdown/reward_function.py", "countdown_reward_malformed_test")
+        truncated = "x</think><request></request><response>h</response><think>still thinking"
+        no_answer = "x</think><answer>3\n+ 1</answer>"  # countdown cannot extract a multi-line answer
+        for text, want_hints in ((truncated, 1), (no_answer, 0)):
+            with self.subTest(text=text):
+                got = countdown.compute_score("countdown", text, {"numbers": [3, 1], "target": 4}, {})
+                self.assertEqual((got["score"], got["malformed"], got["num_hints"]), (0, True, want_hints))
+        got = math.compute_score("math", truncated, {"answer": "4"}, {})
+        self.assertEqual((got["score"], got["malformed"], got["num_hints"]), (0, True, 1))
+
+    def test_countdown_exhausted_requests_score_as_in_math(self):
+        math = load_module("verl/recipe/math/reward_function.py", "math_reward_exhausted_test")
+        countdown = load_module("verl/recipe/countdown/reward_function.py", "countdown_reward_exhausted_test")
+        hint = "<request></request>\n<response>h</response>\n"
+        spent = "<request></request>\n<response>No more hints available.</response>\n"
+        kw = {"hint_penalty": 0.1, "exhausted_penalty": 0.2, "max_exhausted_requests": 2, "nested_request": True}
+        for body, want in ((hint + spent, 0.7), (hint + spent * 3, 0.0)):
+            with self.subTest(exhausted=body.count("No more")):
+                cd = countdown.compute_score_hint(
+                    "countdown", f"x\n{body}y\n</think>\n<answer>3 + 1</answer>",
+                    {"numbers": [3, 1], "target": 4}, {}, **kw)
+                mt = math.compute_score_hint("math", f"x\n{body}y\n</think>\n<answer>4</answer>",
+                                             {"answer": "4"}, {}, **kw)
+                self.assertAlmostEqual(cd["score"], want)
+                self.assertAlmostEqual(mt["score"], want)
+                self.assertEqual((cd["num_hints"], cd["num_exhausted"]), (mt["num_hints"], mt["num_exhausted"]))
+
+
 class LeetCodeAbstainRewardTests(unittest.TestCase):
     def test_batch_abstain_reward(self):
         reward = load_module("verl/recipe/leetcode/reward_function.py", "leetcode_reward_test")
@@ -97,6 +128,30 @@ class LeetCodeAbstainRewardTests(unittest.TestCase):
                                               abstain_position_allowed="after_think")
         self.assertEqual([s["score"] for s in scores], [0.5, 0.0])
         self.assertEqual([s["misplaced_abstain"] for s in scores], [0.0, 1.0])
+
+    def test_verdict_scores(self):
+        reward = load_module("verl/recipe/leetcode/reward_function.py", "leetcode_reward_verdicts")
+        verdicts = [("PASS", None, 1.0), ("WRONG_ANSWER", None, 0.1), ("RUNTIME_ERROR", "IndexError", 0.1),
+                    ("TIMEOUT", None, 0.1), ("TOO_SLOW", None, 0.1), ("RUNTIME_ERROR", "SyntaxError", 0.0),
+                    ("INFRA_ERROR", "worker_died", 0.0)]
+        reward.verify_batch = lambda gts, codes: [{"verdict": v, "error": e} for v, e, _ in verdicts]
+        text = "<think>\nplan\n</think>\n<answer>\n```python\nx = 1\n```\n</answer>"
+        scores = reward.compute_score(["leetcode"] * len(verdicts), [text] * len(verdicts),
+                                      [{"tests": []}] * len(verdicts))
+        self.assertEqual([s["score"] for s in scores], [want for _, _, want in verdicts])
+
+    def test_hint_penalty_shape_matches_math(self):
+        reward = load_module("verl/recipe/leetcode/reward_function.py", "leetcode_reward_shape")
+        math = load_module("verl/recipe/math/reward_function.py", "math_reward_shape")
+        reward.verify_batch = lambda gts, codes: [{"verdict": "PASS", "error": None} for _ in codes]
+        hint = "<request></request>\n<response>h</response>\n"
+        text = "<think>\nplan\n" + hint * 2 + "done\n</think>\n<answer>\n```python\nx = 1\n```\n</answer>"
+        for kw in ({}, {"hint_penalty_shape": "quadratic", "hint_penalty_alpha": 0.5, "hint_penalty_base": 0.1}):
+            got = reward.compute_score_hint(["leetcode"], [text], [{"tests": []}], hint_penalty=0.1, **kw)[0]
+            want = 1 - math.hint_cost(2, 0.1, kw.get("hint_penalty_shape", "linear"),
+                                      kw.get("hint_penalty_alpha", 1.0), kw.get("hint_penalty_base", 0.0))
+            self.assertEqual((got["malformed"], got["num_hints"]), (0.0, 2.0))
+            self.assertAlmostEqual(got["score"], want)
 
 
 class RlMethodsTests(unittest.TestCase):
@@ -119,6 +174,24 @@ class RlMethodsTests(unittest.TestCase):
         self.assertIs(norm_adv([]), True)
         self.assertIs(norm_adv(["algorithm.norm_adv_by_std_in_grpo=False",
                                 "method.params.norm_adv_by_std=True"]), True)
+
+    def test_sys_2_continue_think_and_hint_budgets_scale_with_k(self):
+        from omegaconf import OmegaConf
+        from recipe.methods.utils import registry
+
+        def lengths(*dotlist):
+            config = OmegaConf.from_dotlist(["method.name=sys_2_continue", "data.max_response_length=2048",
+                                             "actor_rollout_ref.rollout.max_model_len=8192",
+                                             "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=16384", *dotlist])
+            registry.apply(config)
+            rollout = config.actor_rollout_ref.rollout
+            return (rollout.think_budget, config.data.max_response_length, rollout.max_model_len,
+                    config.actor_rollout_ref.actor.ppo_max_token_len_per_gpu)
+
+        self.assertEqual(lengths(), (2048, 4096, 8192, 16384))
+        self.assertEqual(lengths("actor_rollout_ref.rollout.subpart_requests=4"), (8192, 16384, 18432, 18432))
+        self.assertEqual(lengths("method.params.hint_budget=1024"), (2048, 3072, 8192, 16384))
+        self.assertEqual(lengths("method.params.max_response_length=6144"), (2048, 6144, 8192, 16384))
 
     def test_legacy_rl_method_names_resolve_in_pipeline_and_registry(self):
         from omegaconf import OmegaConf
@@ -442,13 +515,13 @@ class LeetCodeLaunchTests(unittest.TestCase):
         self.assertIn("actor_rollout_ref.actor.success_loss_weight=0.1", cmd)
         self.assertEqual(env["VERIFIER_SOCKET"], "/test/verifier.sock")
 
-    def test_hint_reference_takes_its_tuned_settings_from_the_config(self):
+    def test_hint_reference_uses_the_shared_defaults_without_answer_forcing(self):
         cmd, _ = self.launch("hint_reference")
         self.assertEqual(cmd[1:3], ["-m", "recipe.methods.utils.main"])
         self.assertIn("reward_model.reward_manager=batch", cmd)
-        for param in ("total_steps=150", "n_samples=16", "think_budget=4096", "answer_budget=512",
-                      "forced_penalty=0.1"):
-            self.assertIn(f"+method.params.{param}", cmd)
+        overridden = [a for a in cmd if a.startswith("+method.params.")]
+        self.assertEqual(overridden, ["+method.params.reward_function=compute_score"])
+        self.assertFalse(any("answer_budget" in a or "think_budget" in a for a in cmd))
 
     def test_self_abstention_uses_the_leetcode_batch_scorer(self):
         cmd, env = self.launch("method_c_self")

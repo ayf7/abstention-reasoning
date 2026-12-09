@@ -335,8 +335,10 @@ class LeetCodeIntegrationTests(unittest.TestCase):
                     )
                     reward = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(reward)
-                    scores = reward.compute_score(["leetcode"] * 3, [gold, wrong, "unfinished"], [gt] * 3)
-                    self.assertEqual([s["score"] for s in scores], [1.0, 0.1, 0.0])
+                    stray_tag = gold.replace("</think>", "</think><think></think>", 1)
+                    scores = reward.compute_score(["leetcode"] * 4, [gold, wrong, "unfinished", stray_tag], [gt] * 4)
+                    self.assertEqual([s["score"] for s in scores], [1.0, 0.1, 0.0, 0.0])
+                    self.assertEqual([s["malformed"] for s in scores], [0.0, 0.0, 1.0, 1.0])
                     hinted = "think <request></request>\n<response>Use addition.</response>\ndone" + gold
                     hint_scores = reward.compute_score_hint(["leetcode"], [hinted], [gt])
                     self.assertAlmostEqual(hint_scores[0]["score"], 0.9)

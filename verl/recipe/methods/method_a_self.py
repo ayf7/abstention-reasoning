@@ -23,8 +23,8 @@ def method_a_self(
     kl_loss_coef: float = 0.001,
     max_prompt_length: int = 2560,
     max_response_length: int = 4640,
-    think_budget: int | None = 4096,
-    answer_budget: int = 512,
+    think_budget: int | None = None,
+    answer_budget: int = 0,  # >0 forces an answer on truncation; off by default
     reward_function: str = "compute_score",
     solving_loss: bool = True,  # v2; False (v1) trains only the <abstain> tokens
     hint_budget: float | None = 2.0,  # target mean final hint level; None keeps hint_cost fixed

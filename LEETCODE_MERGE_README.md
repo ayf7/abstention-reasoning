@@ -256,8 +256,11 @@ How a registry run's parameters are chosen, lowest to highest precedence:
 2. The method config's RL settings (`reward_function`, `multi_turn`→`allow_hint`,
    `max_turns`, `max_hints`, `nested_request`), and any of its `reward_kwargs` that the
    method function declares.
-3. The config's `rl_params`. LeetCode's tuned collaborator runs live here, e.g. o3
-   hint_reference uses 150 steps, n 16, think 4096 + answer 512, and forced_penalty 0.1.
+3. The config's `rl_params`. hint_reference and sys_2_continue have none on any task;
+   sys_2_continue's response is (`think_budget` 2048 + `hint_budget` 2048) × K, with
+   `max_model_len` raised to prompt + response when needed. Answer forcing (`answer_budget`/`forced_penalty`) is off
+   in every method config and method default, so a truncated rollout scores 0 on
+   every task.
 4. method_b_composed sets `max_hints=K` (and `max_turns`) from K.
 5. Explicit train_rl flags (`--learning-rate`→`lr`, `--kl-coef`→`kl_loss_coef`, batch
    sizes, steps, n, lengths). A flag the method doesn't take is an error.

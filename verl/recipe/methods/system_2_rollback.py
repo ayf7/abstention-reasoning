@@ -3,12 +3,12 @@
 Every (problem, hint level) is its own prompt. A rollout that writes <abstain> where its
 method config abstains (system_2_rollback mid-thought; the older abstain_grpo configs after
 thinking) scores abstain_score; otherwise it is scored as hint_reference's rollouts are: 1.0 if
-correct, format_score for a finished wrong attempt, 0.0 else, and forced_penalty off an
-answer that was forced. Answering is then worth p + format_score * (1 - p) to abstaining's
-abstain_score, so the policy should answer when P(correct) is above about 0.44 (0.5 and 0.1).
-system_2_rollback.yaml sets format_score and forced_penalty to 0, so answering beats
-abstaining exactly when P(correct) > abstain_score.
-Defaults are leetcode_o3's method_ac (now hint_reference) RL run settings.
+correct, format_score for a finished wrong attempt, 0.0 else. Answering is then worth
+p + format_score * (1 - p) to abstaining's abstain_score, so the policy should answer when
+P(correct) is above about 0.44 (0.5 and 0.1). system_2_rollback.yaml sets format_score to 0,
+so answering beats abstaining exactly when P(correct) > abstain_score.
+Rollouts are not forced to answer (answer_budget 0; forced_penalty only applies when it is set).
+Batch and length defaults are leetcode_o3's method_ac (now hint_reference) RL run settings.
 """
 import numpy as np
 
@@ -30,13 +30,13 @@ def system_2_rollback(
     kl_loss_coef: float = 0.001,
     max_prompt_length: int = 2560,
     max_response_length: int = 4640,
-    think_budget: int | None = 4096,
-    answer_budget: int = 512,
+    think_budget: int | None = None,
+    answer_budget: int = 0,  # >0 forces an answer on truncation; off by default
     reward_function: str = "compute_score_abstain",
     abstain_position_allowed: str | None = None,  # None: the rollout's abstain position (the method's)
     abstain_score: float = 0.5,
     format_score: float = 0.1,
-    forced_penalty: float = 0.1,
+    forced_penalty: float = 0.0,
     norm_adv_by_std: bool = True,
 ):
     position = trainer.config.actor_rollout_ref.rollout.get("abstain")

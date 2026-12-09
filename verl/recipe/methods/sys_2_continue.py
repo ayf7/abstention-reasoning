@@ -4,21 +4,37 @@ The hint loop (verl/workers/rollout/hint_loop.py) injects the next hint after ea
 injected text is excluded from the loss (its document_mask is 0, which becomes the
 response mask). Reward: correctness, minus hint_penalty per hint, minus exhausted_penalty
 per request past the last hint; more than max_exhausted_requests of those scores 0.
-Defaults are train_rl's, as for every task; the leetcode method config's rl_params
-holds leetcode_o2's method_b (now sys_2_continue) RL run (t4096_s16_150step).
+Defaults are train_rl's, the same for every task (no per-task rl_params). Lengths: the
+model writes at most think_budget tokens of its own (2048, as the other methods' response)
+and the response also holds hint_budget tokens of injected hint text, so the response is
+think_budget + hint_budget. Composed runs (K subparts) scale both by K.
 
 max_hints is 6 while the leetcode prompt promises 4 hints: requests 5 and 6 get
 "No more hints available." and count as exhausted (6 is also the rollout's default).
 """
 import numpy as np
+from omegaconf import OmegaConf
 
 from verl.trainer.ppo import core_algos
 
 from recipe.methods.utils.registry import register_rl_method
 
 
+def _budgets(params, config) -> dict:
+    """Per-subpart think/hint budgets -> the run's think_budget and response length (K subparts)."""
+    k = max(1, int(OmegaConf.select(config, "actor_rollout_ref.rollout.subpart_requests", default=0) or 0),
+            int(OmegaConf.select(config, "actor_rollout_ref.rollout.composed_k", default=0) or 0))
+    think, response = params["think_budget"] * k, params["max_response_length"]
+    if response is None:
+        response = (params["think_budget"] + params["hint_budget"]) * k
+    if think > response:
+        raise ValueError(f"think_budget {think} (x{k} subparts) exceeds max_response_length {response}")
+    return {"actor_rollout_ref.rollout.think_budget": think, "data.max_response_length": response}
+
+
 @register_rl_method("sys_2_continue", reward_kwargs=("hint_penalty", "format_score", "exhausted_penalty",
-                                                     "max_exhausted_requests", "nested_request"))
+                                                     "max_exhausted_requests", "nested_request"),
+                    derive=_budgets)
 def sys_2_continue(
     trainer,
     *,
@@ -29,8 +45,10 @@ def sys_2_continue(
     lr: float = 1e-6,
     kl_loss_coef: float = 0.001,
     max_prompt_length: int = 2048,
-    max_response_length: int = 2048,
-    think_budget: int | None = None,
+    # None: (think_budget + hint_budget) * K. Set explicitly to override.
+    max_response_length: int | None = None,
+    think_budget: int = 2048,
+    hint_budget: int = 2048,
     allow_hint: bool = True,
     max_hints: int = 6,
     max_turns: int = 6,

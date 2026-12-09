@@ -11,4 +11,3 @@ rl_params:
   abstain_position_allowed: mid_think
   abstain_score: 0.5
   format_score: 0.0
-  forced_penalty: 0.0

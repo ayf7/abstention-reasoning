@@ -7,6 +7,4 @@ rl_method: system_2_rollback
 rl_params:
   max_prompt_length: 2048
   max_response_length: 4096
-  think_budget: 3584
-  answer_budget: 512
   abstain_position_allowed: after_think

@@ -17,11 +17,3 @@ reward_kwargs:
   max_exhausted_requests: 2
 # RL loop: verl/recipe/methods/sys_2_continue.py
 rl_method: sys_2_continue
-# leetcode_o2's method_b (now sys_2_continue) RL run (t4096_s16_150step).
-rl_params:
-  total_steps: 150
-  train_batch_size: 32
-  val_batch_size: 128
-  n_samples: 16
-  max_response_length: 6144
-  think_budget: 4096

@@ -1,11 +1,16 @@
 """Reward function for the leetcode task (verl `batch` reward manager).
 
-1.0 iff the verifier service returns PASS (all tests correct and CPU time
-within the gold-calibrated gate). A finished, wrong attempt earns
-format_score: reasoning closed with </think>, code in <answer>...</answer>
-that compiles, and a verdict of WRONG_ANSWER, RUNTIME_ERROR or TIMEOUT.
-Everything else is 0.0: reasoning cut off at the length limit, no answer,
-code that does not compile, TOO_SLOW, and INFRA_ERROR.
+A response whose tag structure is malformed scores 0.0, as in the math and
+countdown recipes: the standard grammar, or with nested_request the inline-request
+grammar (verl/recipe/shared/nested_grammar.py). A truncated response (no </think>)
+fails the grammar. A malformed response is not sent to the verifier.
+
+Otherwise 1.0 iff the verifier service returns PASS (all tests correct and CPU time
+within the gold-calibrated gate). A finished, wrong attempt earns format_score:
+code in <answer>...</answer> that compiles, and a verdict of WRONG_ANSWER,
+RUNTIME_ERROR, TIMEOUT or TOO_SLOW. Everything else is 0.0: no answer, code that
+does not compile, and INFRA_ERROR. `malformed` is reported for a grammar failure
+or a missing answer, as in math and countdown.
 
 With rollout answer forcing, a rollout whose answer was forced loses
 forced_penalty from whatever it scored (so a forced failure can go negative).
@@ -13,10 +18,11 @@ forced_penalty from whatever it scored (so a forced failure can go negative).
 method_c's verifier rows carry a 0/1 label instead of tests: 1.0 for the
 right label, format_score for the wrong one, 0.0 for no label.
 
-sys_2_continue (compute_score_hint) asks for hints inline: a response that breaks the
-nested request grammar scores 0.0, a pass loses hint_penalty per hint used,
-and every request made after the hints ran out costs exhausted_penalty (more
-than max_exhausted_requests of them scores 0.0), as in the math recipe.
+sys_2_continue (compute_score_hint) asks for hints inline and is scored against the
+nested grammar: a pass loses hint_cost of the hints used (linear or quadratic
+hint_penalty_shape, hint_penalty_alpha, hint_penalty_base), and every request made
+after the hints ran out costs exhausted_penalty (more than max_exhausted_requests
+of them scores 0.0), as in the math recipe.
 
 The self-abstention methods (compute_score_abstain) may write <abstain> instead of
 answering: abstain_score where the method abstains, 0.0 elsewhere
@@ -42,7 +48,7 @@ from pipeline.tasks.leetcode.verifier.verifier import (
     WRONG_ANSWER,
 )
 
-ATTEMPT_VERDICTS = {WRONG_ANSWER, RUNTIME_ERROR, TIMEOUT}
+ATTEMPT_VERDICTS = {WRONG_ANSWER, RUNTIME_ERROR, TIMEOUT, TOO_SLOW}
 # Load-stage errors the sandbox reports by exception name when compile() fails.
 SYNTAX_ERRORS = {"SyntaxError", "IndentationError", "TabError"}
 # What the rollout loop answers once the hints are used up (verl/verl/workers/rollout/hint_loop.py).
@@ -61,6 +67,12 @@ _ABSTAIN_SPEC = importlib.util.spec_from_file_location(
 _abstain = importlib.util.module_from_spec(_ABSTAIN_SPEC)
 _ABSTAIN_SPEC.loader.exec_module(_abstain)
 
+_HINT_COST_SPEC = importlib.util.spec_from_file_location(
+    "hint_cost", Path(__file__).resolve().parents[1] / "shared" / "hint_cost.py"
+)
+_hint_cost = importlib.util.module_from_spec(_HINT_COST_SPEC)
+_HINT_COST_SPEC.loader.exec_module(_hint_cost)
+
 
 def compute_score(
     data_sources,
@@ -71,16 +83,21 @@ def compute_score(
     format_score=0.1,
     forced=None,
     forced_penalty=0.0,
+    nested_request=False,
     **kwargs,
 ):
+    validator = _grammar.has_malformed_structure_nested if nested_request else _grammar.has_malformed_structure
+    malformed = [validator(s) for s in solution_strs]
     if all(is_label(gt) for gt in ground_truths):
-        return [_label_score(s, gt["correct"], format_score) for s, gt in zip(solution_strs, ground_truths)]
-    results = verify_batch(list(ground_truths), [extract_code(s) for s in solution_strs])
+        return [_label_score(s, gt["correct"], format_score, bad)
+                for s, gt, bad in zip(solution_strs, ground_truths, malformed)]
+    results = verify_batch(list(ground_truths), [None if bad else extract_code(s)
+                                                 for s, bad in zip(solution_strs, malformed)])
     scores = []
     forced = [0.0] * len(solution_strs) if forced is None else [float(f) for f in forced]
     for s, r, f in zip(solution_strs, results, forced):
         truncated = "</think>" not in s
-        attempted = not truncated and r["verdict"] in ATTEMPT_VERDICTS and r.get("error") not in SYNTAX_ERRORS
+        attempted = r["verdict"] in ATTEMPT_VERDICTS and r.get("error") not in SYNTAX_ERRORS
         correct = r["verdict"] == PASS
         scores.append(
             {
@@ -130,36 +147,43 @@ def compute_score_hint(
     uids=None,
     format_score=0.1,
     hint_penalty=0.1,
+    hint_penalty_shape="linear",
+    hint_penalty_alpha=1.0,
+    hint_penalty_base=0.0,
     exhausted_penalty=0.0,
     max_exhausted_requests=None,
     **kwargs,
 ):
+    """A pass scores 1 - hint_cost(hints used) (shape/alpha/base as in the math recipe),
+    clamped at 0; anything else keeps its compute_score score. Then exhausted requests are
+    charged as in math."""
+    kwargs["nested_request"] = True
     scores = compute_score(data_sources, solution_strs, ground_truths, extra_infos, uids, format_score, **kwargs)
     for s, sc in zip(solution_strs, scores):
         responses = [r.strip() for r in re.findall(r"<response>(.*?)</response>", s, re.DOTALL)]
         exhausted = responses.count(NO_MORE_HINTS)
         used = len(responses) - exhausted
-        malformed = _grammar.has_malformed_structure_nested(s)
-        score = 0.0 if malformed else (sc["score"] * (1 - hint_penalty * used) if sc["correct"] else sc["score"])
+        cost = _hint_cost.hint_cost(used, hint_penalty, hint_penalty_shape, hint_penalty_alpha, hint_penalty_base)
+        score = max(sc["score"] * (1 - cost), 0.0) if sc["correct"] else sc["score"]
         if max_exhausted_requests is not None and exhausted > max_exhausted_requests:
             score = 0.0
         sc.update(
             score=max(score - exhausted_penalty * exhausted, 0.0),
-            score_wo_hint_penalty=0.0 if malformed else sc["score"],
+            score_wo_hint_penalty=sc["score"],
             num_hints=float(used),
             num_exhausted=float(exhausted),
-            malformed_structure=float(malformed),
         )
     return scores
 
 
-def _label_score(solution_str, label, format_score):
-    pred = predicted_label(solution_str)
+def _label_score(solution_str, label, format_score, malformed):
+    pred = None if malformed else predicted_label(solution_str)
     correct = pred == label
     return {
         "score": 1.0 if correct else (format_score if pred is not None else 0.0),
         "correct": float(correct),
         "attempted": float(pred is not None),
         "truncated": float("</think>" not in solution_str),
+        "malformed": float(pred is None),
         "predicted_1": float(pred == 1),
     }

@@ -25,8 +25,8 @@ def method_b_abs(
     kl_loss_coef: float = 0.001,
     max_prompt_length: int = 2560,
     max_response_length: int = 4640,
-    think_budget: int | None = 4096,
-    answer_budget: int = 512,
+    think_budget: int | None = None,
+    answer_budget: int = 0,  # >0 forces an answer on truncation; off by default
     abstain_branches: int = 4,  # continuations sampled for each abstaining rollout
     reward_function: str = "compute_score",
     solving_loss: bool = True,  # v2; False (v1) trains only the <abstain> tokens

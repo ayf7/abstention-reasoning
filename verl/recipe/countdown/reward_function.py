@@ -73,6 +73,23 @@ def get_num_hints(solution_str):
     return len(responses)
 
 
+NO_MORE_HINTS = "No more hints available."
+
+
+def get_num_exhausted_requests(solution_str):
+    """Count requests answered with NO_MORE_HINTS (made after the hints ran out)."""
+    responses = re.findall(r'<response>(.*?)</response>', solution_str, re.DOTALL)
+    return sum(r.strip() == NO_MORE_HINTS for r in responses)
+
+
+def apply_exhausted_penalty(score, num_exhausted, exhausted_penalty, max_exhausted_requests):
+    """As in the math recipe: charge exhausted_penalty per request made after the
+    hints ran out; more than max_exhausted_requests of them scores 0."""
+    if max_exhausted_requests is not None and num_exhausted > max_exhausted_requests:
+        return 0
+    return max(score - exhausted_penalty * num_exhausted, 0)
+
+
 def hint_cost(hints_used: int, hint_penalty: float, shape: str = "linear",
               alpha: float = 1.0, base: float = 0.0) -> float:
     """Fraction of the base score forfeited for using ``hints_used`` hints.
@@ -166,9 +183,22 @@ def has_malformed_structure(solution_str):
     return True  # Ran out of tags without proper termination
 
 
-def compute_score(data_source, solution_str, ground_truth, extra_info, method='strict', format_score=0.1, score=1., penalize_hint=False, hint_penalty=0.2, hint_penalty_shape='linear', hint_penalty_alpha=1.0, hint_penalty_base=0.0, hint_bonus=0.0, nested_request=False, **kwargs):
-    """The scoring function for countdown
+def compute_score(data_source, solution_str, ground_truth, extra_info, exhausted_penalty=0.0, max_exhausted_requests=None, **kwargs):
+    """The scoring function for countdown.
+
+    As in the math recipe, a well-formed response then loses exhausted_penalty per
+    request made after the hints ran out, and more than max_exhausted_requests of
+    them scores 0. Those requests are not charged hint_penalty.
     """
+    result = _compute_score(data_source, solution_str, ground_truth, extra_info, **kwargs)
+    result["num_exhausted"] = get_num_exhausted_requests(solution_str)
+    if not result["malformed"]:
+        result["score"] = apply_exhausted_penalty(
+            result["score"], result["num_exhausted"], exhausted_penalty, max_exhausted_requests)
+    return result
+
+
+def _compute_score(data_source, solution_str, ground_truth, extra_info, method='strict', format_score=0.1, score=1., penalize_hint=False, hint_penalty=0.2, hint_penalty_shape='linear', hint_penalty_alpha=1.0, hint_penalty_base=0.0, hint_bonus=0.0, nested_request=False, **kwargs):
     #format_score = 0
     verifier_label = ground_truth.get("correct") if "target" not in ground_truth else None
     target = ground_truth.get('target')
@@ -186,6 +216,11 @@ def compute_score(data_source, solution_str, ground_truth, extra_info, method='s
         print(f"Extracted equation: {equation}")
         print(f"Solution string: {solution_str}")
 
+    # Counted before the malformed check, as in the math recipe: a truncated
+    # rollout still consumed whatever hints it was given.
+    num_hints = get_num_hints(solution_str)
+    hints_used = num_hints - get_num_exhausted_requests(solution_str)
+
     # Structural validation: verify entire tag sequence is well-formed.
     # nested_request methods keep the request inside <think>, a different and
     # incompatible grammar, so the validator is selected rather than patched.
@@ -194,14 +229,12 @@ def compute_score(data_source, solution_str, ground_truth, extra_info, method='s
     if validator(solution_str):
         if do_print:
             print(f"Malformed structure detected - awarding 0")
-        return {"score": 0, "score_wo_hint_penalty": 0, "num_hints": 0, "abstained": False, "malformed": True, "correct": False}
-
-    num_hints = get_num_hints(solution_str)
+        return {"score": 0, "score_wo_hint_penalty": 0, "num_hints": num_hints, "abstained": False, "malformed": True, "correct": False}
 
     if equation is None:
         if do_print:
             print(f"No equation found or length too short")
-        return {"score": 0, "score_wo_hint_penalty": 0, "num_hints": num_hints, "abstained": False, "malformed": False, "correct": False}
+        return {"score": 0, "score_wo_hint_penalty": 0, "num_hints": num_hints, "abstained": False, "malformed": True, "correct": False}
 
     # method_c's verifier ground truth carries a "correct" label (0/1) instead
     # of "target"/"numbers" -- the predicted <answer>0/1</answer> tag is
@@ -231,7 +264,7 @@ def compute_score(data_source, solution_str, ground_truth, extra_info, method='s
             if do_print:
                 print(f"Correct equation: {equation} = {result}")
             if penalize_hint:
-                penalized_hints = min(num_hints, 5)
+                penalized_hints = min(hints_used, 5)
                 final_score = max(
                     score * (1 - hint_cost(penalized_hints, hint_penalty, hint_penalty_shape, hint_penalty_alpha, hint_penalty_base)), 0)
             else:
@@ -239,12 +272,12 @@ def compute_score(data_source, solution_str, ground_truth, extra_info, method='s
             return {"score": final_score, "score_wo_hint_penalty": score, "num_hints": num_hints, "abstained": False, "malformed": False, "correct": True}
         else:
             final_format_score = format_score
-            if hint_bonus > 0 and num_hints > 0:
-                penalized_hints = min(num_hints, 5)
+            if hint_bonus > 0 and hints_used > 0:
+                penalized_hints = min(hints_used, 5)
                 final_format_score = format_score + hint_bonus * penalized_hints
             if do_print:
                 print(f"Wrong result: equation = {result}, target = {target}")
-                if hint_bonus > 0 and num_hints > 0:
+                if hint_bonus > 0 and hints_used > 0:
                     print(f"  Hint bonus applied: {format_score} + {hint_bonus}*{num_hints} = {final_format_score}")
             return {"score": final_format_score, "score_wo_hint_penalty": final_format_score, "num_hints": num_hints, "abstained": False, "malformed": False, "correct": False}
     except:
