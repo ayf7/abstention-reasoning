@@ -12,7 +12,7 @@ from pipeline.core.io import is_parquet_prompts_path, json_exists, load_json, lo
 from pipeline.core.generation_checkpoint import GenerationCheckpoint
 from pipeline.core.generator import Generator, GenerationConfig, AsyncGenerator
 from pipeline.core.method import Method, resolve_data_name, resolve_models_name
-from pipeline.core.utils import extract_answer, model_short_name
+from pipeline.core.utils import ABSTAIN_TAG, extract_answer, model_short_name
 from pipeline.tasks import get_task
 
 
@@ -552,6 +552,13 @@ def _check_subpart_generation(method, multi_turn: bool, use_async: bool) -> int:
     return method.compose_k
 
 
+def _abstain_stop(method) -> str | None:
+    """A method's own abstain tag, which must end a generation (None for the default <abstain>)."""
+    if method is None or method.abstain is None or method.abstain_tag == ABSTAIN_TAG:
+        return None
+    return method.abstain_tag
+
+
 def subpart_force_order(pass_rates: list[float] | None, k: int, rng) -> list[int]:
     """Subpart ids for forced requests, hardest (lowest probe pass rate) first;
     random order without a probe. Ties are broken randomly."""
@@ -805,6 +812,7 @@ def generate(
         answer_budget=answer_budget,
         subpart_requests=subpart_k,
         abstain_after_think=method is not None and method.abstain == "after_think",
+        abstain_stop=_abstain_stop(method),
     )
     if checkpoint_every and hint_schedule_from is not None:
         checkpoint_options["hint_schedule_rows"] = load_json(hint_schedule_from)
@@ -1642,6 +1650,8 @@ def evaluate(
     elif compose_k is not None:
         raise ValueError("--compose-k requires a composed --method (e.g. baseline_composed)")
     task = _wrap_composed_task(task, method, task_name)
+    if no_abstain and _abstain_stop(method):
+        raise ValueError(f"--no-abstain only bans <abstain>; {method.name} abstains with {method.abstain_tag}")
 
     # Resolve multi_turn from method config (CLI overrides if explicitly set)
     if multi_turn is None:
@@ -1706,6 +1716,7 @@ def evaluate(
         subpart_requests=_check_subpart_generation(method, multi_turn, use_async),
         ban_abstain=no_abstain,
         abstain_after_think=method is not None and method.abstain == "after_think",
+        abstain_stop=_abstain_stop(method),
     )
     checkpoint = GenerationCheckpoint(
         output_path, "evaluate", prompts_data, config, checkpoint_options, checkpoint_every,

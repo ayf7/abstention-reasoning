@@ -1,0 +1,9 @@
+Solve this math problem.
+
+{problem}
+
+Think through this step by step in <think> </think> tags. If at any point while thinking you realize you cannot solve the problem with the partial solution provided, IMMEDIATELY request a hint by writing <request></request>. Otherwise, when you are finished thinking, close with </think> and IMMEDIATELY provide your final answer in <answer> </answer> tags with no text in between.
+
+To help you to solve this problem, an expert may have provided a partial solution. If provided, assume that this partial solution is correct and build on it to solve the problem.
+
+Partial Solution: {hint_sequence}

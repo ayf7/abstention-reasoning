@@ -3,6 +3,7 @@
 import asyncio
 import re
 from dataclasses import dataclass
+from typing import Optional
 
 _RESPONSE_TAG_RE = re.compile(r'<response>.*?</response>', re.DOTALL)
 
@@ -347,6 +348,8 @@ class GenerationConfig:
     abstain_after_think: bool = False  # The model may write <abstain> instead of <answer>
                                        # after </think>, so forcing must not open <answer>
                                        # there: a truncation gets </think> and then chooses.
+    abstain_stop: Optional[str] = None  # A method's own abstain tag (sys_2_rollback:
+                                        # <request></request>) ends a single-turn generation.
 
 
 class _SamplingParams:
@@ -424,7 +427,7 @@ class Generator(_SamplingParams):
             (each prompt can have multiple samples if num_samples > 1)
         """
 
-        stop = DEFAULT_STOP_STRINGS
+        stop = DEFAULT_STOP_STRINGS + ([self.config.abstain_stop] if self.config.abstain_stop else [])
         base_seed = self.config.seed
         # One SamplingParams per prompt, each with its own seed offset --
         # sharing a single SamplingParams object (and thus one fixed seed)
@@ -1249,7 +1252,7 @@ class AsyncGenerator(_SamplingParams):
         # why sharing one fixed seed across many different prompt requests
         # badly skews per-prompt binary decisions (e.g. a verifier's
         # accept/reject rate) once num_samples/n is small (n=1 especially).
-        stop = DEFAULT_STOP_STRINGS
+        stop = DEFAULT_STOP_STRINGS + ([self.config.abstain_stop] if self.config.abstain_stop else [])
         base_seed = self.config.seed
 
         def make_sampling_params(idx: int):

@@ -12,7 +12,7 @@ METHOD_PATHS = ROOT / "launch_scripts" / "lib" / "method_paths.sh"
 
 class PipelineLauncherTests(unittest.TestCase):
     def launch(self, method, *options, task="math", model="qwen3-4b",
-               data_name=None, all_commands=False, existing=()):
+               data_name=None, all_commands=False, existing=(), check=True):
         """Run a launcher with python/date stubbed, from a scratch working directory.
 
         Launchers resolve artifact paths relative to the working directory, falling
@@ -40,6 +40,7 @@ class PipelineLauncherTests(unittest.TestCase):
             script = {
                 "no_hint_reference": "run_pipeline_no_hint_reference.sh",
                 "hint_reference": "run_pipeline_hint_reference.sh",
+                "sys_2_rollback": "run_pipeline_sys_2_rollback.sh",
             }[method]
             values = (
                 task, model, "Qwen/Qwen3-4B-Base",
@@ -64,8 +65,11 @@ class PipelineLauncherTests(unittest.TestCase):
                 },
                 capture_output=True,
                 text=True,
-                check=True,
             )
+            if check:
+                result.check_returncode()
+            else:
+                return result
         commands = [
             ["-m", *command.splitlines()]
             for command in result.stdout.split("-m\n")[1:]
@@ -219,3 +223,109 @@ class PipelineLauncherTests(unittest.TestCase):
         )
         expected = [f"{n}={LEGACY_ARTIFACT_NAMES.get(n, '')}" for n in names]
         self.assertEqual(result.stdout.splitlines(), expected)
+
+
+class RollbackPipelineLauncherTests(unittest.TestCase):
+    launch = PipelineLauncherTests.launch
+
+    def test_sft_uses_reference_initialization_and_generated_rollback_data(self):
+        for task, data_name, extra, teacher in (
+            ("math", "math_o2", (), "qwen3-14b"),
+            ("countdown", "countdown_o2", ("GEN_MODEL=Qwen/Qwen3-32B",), "qwen3-32b"),
+            ("leetcode", "leetcode_o3", (), "qwen3-14b"),
+        ):
+            init = f"models/{data_name}/hint_reference_rl/reference/model"
+            with self.subTest(task=task):
+                commands = self.launch(
+                    "sys_2_rollback", "INIT_RUN_ID=reference", *extra,
+                    "PIPELINE=sft_generate,train_sft", "RESAMPLE_ROUNDS=0",
+                    task=task, data_name=data_name, existing=(init,), all_commands=True,
+                )
+                built = [c[4] for c in commands if c[1] == "scripts.build_sys_2_rollback_sft"]
+                expected = [
+                    f"data/{data_name}/sft_datasets/{split}__sys_2_rollback__abstainmix-{teacher}.json"
+                    for split in ("sft_train", "sft_val")
+                ]
+                self.assertEqual(built, expected)
+                sft = next(c for c in commands if c[2] == "train_sft")
+                self.assertEqual(sft[sft.index("--method") + 1], "sys_2_rollback")
+                self.assertEqual(sft[sft.index("--base-model") + 1], init)
+                self.assertEqual(sft[sft.index("--dataset") + 1], built[0])
+                self.assertEqual(sft[sft.index("--eval-dataset") + 1], built[1])
+                self.assertIn("--strip-think-tokens", sft)
+
+    def test_checkpoint_handoffs_pin_default_ids_and_preserve_independent_overrides(self):
+        dated = "12_04-sys_2_rollback-qwen3-4b"
+        for extra, sft_id, rl_id in (
+            ((), dated, f"{dated}_r0.5"),
+            (("ABSTAIN_SCORE=0.7",), dated, f"{dated}_r0.7"),
+            (("RUN_ID_SFT=older-sft",), "older-sft", f"{dated}_r0.5"),
+            (("RUN_ID_RL=custom-rl",), dated, "custom-rl"),
+            (("RUN_ID_SFT=custom-sft", "RUN_ID_RL=custom-rl"), "custom-sft", "custom-rl"),
+        ):
+            init = "models/math_o2/hint_reference_rl/reference/model"
+            with self.subTest(extra=extra):
+                commands = self.launch(
+                    "sys_2_rollback", "INIT_RUN_ID=reference", *extra,
+                    "PIPELINE=train_sft,train_rl,evaluate", data_name="math_o2", existing=(init,),
+                )
+                sft, rl, evaluation = (commands[c] for c in ("train_sft", "train_rl", "evaluate"))
+                self.assertEqual(sft[sft.index("--run-id") + 1], sft_id)
+                self.assertEqual(sft[sft.index("--experiment-name") + 1], sft_id)
+                self.assertEqual(rl[rl.index("--run-id") + 1], sft_id)
+                self.assertEqual(
+                    rl[rl.index("--sft-model") + 1],
+                    f"models/math_o2/sys_2_rollback_sft/{sft_id}/model",
+                )
+                self.assertEqual(rl[rl.index("--experiment-name") + 1], rl_id)
+                self.assertEqual(evaluation[evaluation.index("--run-id") + 1], rl_id)
+                self.assertEqual(evaluation[evaluation.index("--model") + 1], "rl")
+
+    def test_separate_rl_and_evaluation_invocations_use_exact_ids(self):
+        commands = self.launch(
+            "sys_2_rollback", "RUN_ID_SFT=older-sft", "PIPELINE=train_rl",
+        )
+        rl = commands["train_rl"]
+        self.assertEqual(
+            rl[rl.index("--sft-model") + 1], "models/math_o3/sys_2_rollback_sft/older-sft/model",
+        )
+        for extra, expected in (
+            ((), "12_04-sys_2_rollback-qwen3-4b_r0.5"),
+            (("run_id_rl=11_30-existing-rl",), "11_30-existing-rl"),
+        ):
+            with self.subTest(extra=extra):
+                args = self.launch("sys_2_rollback", *extra, "pipeline=evaluate")["evaluate"]
+                self.assertEqual(args[args.index("--run-id") + 1], expected)
+
+    def test_sft_reference_namespace_override_and_prerequisite_checks(self):
+        init = "models/reference-data/hint_reference_rl/reference/model"
+        commands = self.launch(
+            "sys_2_rollback", "INIT_RUN_ID=reference", "INIT_DATA_NAME=reference-data",
+            "PIPELINE=train_sft", model="qwen2.5-3b", data_name="math_o2", existing=(init,),
+        )
+        sft = commands["train_sft"]
+        self.assertEqual(sft[sft.index("--base-model") + 1], init)
+        self.assertNotIn("--strip-think-tokens", sft)
+        for extra in ((), ("INIT_RUN_ID=missing",)):
+            with self.subTest(extra=extra):
+                result = self.launch(
+                    "sys_2_rollback", *extra, "PIPELINE=create_prompts,train_sft", check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("hint_reference", result.stderr)
+                self.assertNotIn("-m\n", result.stdout)
+
+    def test_rejects_positional_missing_and_legacy_options(self):
+        for args in (
+            ["math", "qwen3-4b", "Qwen/Qwen3-4B-Base", "math_o2"],
+            ["TASK=math", "MODEL=qwen3-4b", "HF_MODEL=Qwen/Qwen3-4B-Base"],
+            ["TASK=math", "MODEL=qwen3-4b", "HF_MODEL=Qwen/Qwen3-4B-Base",
+             "DATA_NAME=math_o2", "run_id=old"],
+        ):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    ["bash", str(ROOT / "launch_scripts/run_pipeline_sys_2_rollback.sh"), *args],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("-m\n", result.stdout)

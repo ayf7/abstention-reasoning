@@ -264,7 +264,8 @@ class vLLMRollout(BaseRollout):
         if custom_stop and isinstance(custom_stop, str):
             stop = custom_stop.split(",")
         else:
-            stop = ["</answer>", "<abstain>"]
+            # A method abstaining with its own tag (sys_2_rollback: <request></request>) stops there.
+            stop = ["</answer>", config.get("abstain_tag", None) or "<abstain>"]
 
         kwargs = dict(
                 n=1,
@@ -386,6 +387,7 @@ class vLLMRollout(BaseRollout):
             composed_k=int(self.config.get("composed_k", 0) or 0),
             decide_after_think=abstain == "after_think",
             opens_think=abstain == "before_think",
+            abstain_tag=self.config.get("abstain_tag", None),
         )
         continuous = bool(self.config.get("continuous_hints", False))
         if not getattr(self, "_logged_budgets", False):

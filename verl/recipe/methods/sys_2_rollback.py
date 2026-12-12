@@ -1,12 +1,12 @@
-"""system_2_rollback (formerly abstain_grpo): GRPO with abstaining scored as a fixed reward.
+"""sys_2_rollback (formerly abstain_grpo): GRPO with abstaining scored as a fixed reward.
 
 Every (problem, hint level) is its own prompt. A rollout that writes <abstain> where its
-method config abstains (system_2_rollback mid-thought; the older abstain_grpo configs after
+method config abstains (sys_2_rollback mid-thought; the older abstain_grpo configs after
 thinking) scores abstain_score; otherwise it is scored as hint_reference's rollouts are: 1.0 if
 correct, format_score for a finished wrong attempt, 0.0 else. Answering is then worth
 p + format_score * (1 - p) to abstaining's abstain_score, so the policy should answer when
-P(correct) is above about 0.44 (0.5 and 0.1). system_2_rollback.yaml sets format_score to 0,
-so answering beats abstaining exactly when P(correct) > abstain_score.
+P(correct) is above about 0.44 (0.5 and 0.1). format_score is left at its 0.1 default, as
+for the other merged methods.
 Rollouts are not forced to answer (answer_budget 0; forced_penalty only applies when it is set).
 Batch and length defaults are leetcode_o3's method_ac (now hint_reference) RL run settings.
 """
@@ -17,9 +17,9 @@ from verl.trainer.ppo import core_algos
 from recipe.methods.utils.registry import register_rl_method
 
 
-@register_rl_method("system_2_rollback", reward_kwargs=("abstain_position_allowed", "abstain_score",
+@register_rl_method("sys_2_rollback", reward_kwargs=("abstain_position_allowed", "abstain_score",
                                                         "format_score", "forced_penalty"))
-def system_2_rollback(
+def sys_2_rollback(
     trainer,
     *,
     total_steps: int = 150,

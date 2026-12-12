@@ -1,0 +1,18 @@
+# Fixed-reward abstention GRPO (formerly run as --method method_b_abs --rl-method
+# abstain_grpo): every (question, hint level) prompt is its own GRPO group, scored
+# correct = 1, well-formed wrong = format_score (default 0.1), malformed = 0,
+# abstain = abstain_score (lambda). Not the
+# method_b_abs hint-chain objective. Abstains mid-thought, as method_b_abs does, but
+# by writing a hint request, <request></request> (sys_2_continue's request tag), that
+# is never answered: the rollout ends there. Its templates are method_b_abs's with
+# that instruction.
+template_variant: sys_2_rollback
+abstain: mid_think
+abstain_tag: "<request></request>"
+# RL settings live in verl/recipe/methods/sys_2_rollback.py.
+rl_method: sys_2_rollback
+rl_params:
+  max_prompt_length: 2048
+  max_response_length: 4096
+  abstain_position_allowed: mid_think
+  abstain_score: 0.5

@@ -1,5 +1,5 @@
 """Self-abstention methods (method_a_self, method_b_abs, method_c_self, abstain_grpo,
-system_2_rollback) and
+sys_2_rollback) and
 their composed forms: reward wrapping, registry launches, prompts, SFT masking, generation."""
 
 import importlib.util
@@ -51,6 +51,13 @@ class AbstainRewardTests(unittest.TestCase):
         bad = self.score("think<abstain>")  # mid-think where only after_think is allowed
         self.assertEqual((bad["score"], bad["abstained"], bad["misplaced_abstain"]), (0.0, 0.0, 1.0))
         self.assertEqual(self.score("<abstain>", allowed="before_think")["score"], 0.5)
+
+    def test_custom_abstain_tag_replaces_abstain(self):
+        tag = "<request></request>"
+        ok = self.score("think\n\n<request></request>", allowed="mid_think", abstain_tag=tag)
+        self.assertEqual((ok["score"], ok["abstained"]), (0.5, 1.0))
+        other = self.score("think\n\n<abstain>", allowed="mid_think", abstain_tag=tag)
+        self.assertEqual((other["score"], other["abstained"]), (0.0, 0.0))
 
     def test_answers_score_like_the_base_with_the_same_keys(self):
         result = self.score("think</think>\n<answer>3 + 1</answer>")
@@ -156,7 +163,7 @@ class LeetCodeAbstainRewardTests(unittest.TestCase):
 
 class RlMethodsTests(unittest.TestCase):
     def test_params_read_without_importing_the_registry(self):
-        params = rl_method_params("system_2_rollback")
+        params = rl_method_params("sys_2_rollback")
         self.assertEqual(params["reward_function"], "compute_score_abstain")
         self.assertIn("abstain_position_allowed", params)
         with self.assertRaises(ValueError):
@@ -199,7 +206,8 @@ class RlMethodsTests(unittest.TestCase):
 
         from pipeline.core.method_names import LEGACY_RL_METHOD_ALIASES, canonical_rl_method_name
 
-        self.assertEqual(canonical_rl_method_name("abstain_grpo", warn=False), "system_2_rollback")
+        self.assertEqual(canonical_rl_method_name("abstain_grpo", warn=False), "sys_2_rollback")
+        self.assertEqual(canonical_rl_method_name("system_2_rollback", warn=False), "sys_2_rollback")
         self.assertEqual(canonical_rl_method_name("method_b_abs", warn=False), "method_b_abs")
         self.assertEqual(registry.LEGACY_NAMES, LEGACY_RL_METHOD_ALIASES)
         for legacy, canonical in LEGACY_RL_METHOD_ALIASES.items():
@@ -262,6 +270,16 @@ class SelfAbstentionDataTests(unittest.TestCase):
         self.assertEqual([(r["source_index"], r["hint_level"]) for r in rows[:3]], [(0, 0), (0, 1), (0, 2)])
         self.assertEqual(len(rows), 4 * 3)
 
+    def test_sys_2_rollback_prompts_every_level_of_every_problem(self):
+        rows = load_json(create_prompts("countdown", method_name="sys_2_rollback", split_name="eval", num_hints=5))
+        self.assertEqual(len(rows), 4 * 4)  # 3 hints each: levels 0..3, no whole-chain skip
+        self.assertEqual(sorted({r["hint_level"] for r in rows}), [0, 1, 2, 3])
+        content = rows[0]["prompt"][1]["content"]
+        self.assertIn("<request></request>", content)
+        self.assertNotIn("<abstain>", content)
+        self.assertEqual(load_json(create_prompts("countdown", method_name="method_b_abs", split_name="eval",
+                                                  num_hints=5)), [])  # whole chains only
+
     def test_before_think_prompts_have_no_assistant_prefix(self):
         rows = load_json(create_prompts("countdown", method_name="method_a_self", split_name="eval", num_hints=2))
         self.assertTrue(all(r["prompt"][-1]["role"] != "assistant" or r["prompt"][-1]["content"] == ""
@@ -300,19 +318,20 @@ class MethodRenameTests(unittest.TestCase):
                 self.assertEqual((method.name, method.legacy_name), (canonical, legacy))
         # abstain_grpo stays its own (after-think) method; only its RL objective was renamed.
         method = Method.load("abstain_grpo", "math")
-        self.assertEqual((method.name, method.rl_method, method.abstain), ("abstain_grpo", "system_2_rollback",
+        self.assertEqual((method.name, method.rl_method, method.abstain), ("abstain_grpo", "sys_2_rollback",
                                                                           "after_think"))
         self.assertEqual(Method.load("method_b_abs", "math").legacy_name, None)
 
-    def test_system_2_rollback_abstains_mid_think_under_its_own_rl_method(self):
+    def test_sys_2_rollback_abstains_mid_think_under_its_own_rl_method(self):
         for task in ("math", "countdown", "leetcode"):
             with self.subTest(task=task):
-                method = Method.load("system_2_rollback", task)
-                self.assertEqual((method.rl_method, method.abstain), ("system_2_rollback", "mid_think"))
+                method = Method.load("sys_2_rollback", task)
+                self.assertEqual((method.rl_method, method.abstain), ("sys_2_rollback", "mid_think"))
                 self.assertEqual(method.rl_params["abstain_position_allowed"], "mid_think")
                 self.assertEqual(method.rl_params["abstain_score"], 0.5)
-                self.assertEqual(method.legacy_name, "method_b_abs")
+                self.assertIsNone(method.legacy_name)
                 self.assertTrue(method.load_template(task, "rl"))
+                self.assertEqual(Method.load("system_2_rollback", task).name, "sys_2_rollback")
 
     def test_paths_fall_back_to_legacy_artifacts_only_when_canonical_is_missing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -339,11 +358,12 @@ class MethodRenameTests(unittest.TestCase):
                 self.assertEqual(method.run_dir("countdown", "rl", "old-run"), legacy_run)
                 self.assertEqual(method.run_dir("countdown", "rl", "new-run"),
                                  root / "models/countdown/no_hint_reference_rl/new-run")
-                # Pre-rename system_2_rollback runs were method_b_abs runs.
+                # Rollback no longer reads its predecessor's artifacts.
                 rollback = Method.load("system_2_rollback", "countdown")
                 old = root / "models/countdown/method_b_abs_rl/12_01-abstain_grpo-qwen3-4b_r0.3"
                 old.mkdir(parents=True)
-                self.assertEqual(rollback.run_dir("countdown", "rl", old.name), old)
+                self.assertEqual(rollback.run_dir("countdown", "rl", old.name),
+                                 root / f"models/countdown/sys_2_rollback_rl/{old.name}")
 
 
 class AbstainSftBuilderTests(unittest.TestCase):
@@ -428,6 +448,13 @@ class SelfAbstentionLaunchTests(unittest.TestCase):
         self.assertFalse(any(a.startswith("custom_reward_function.name=") for a in cmd))  # the registry sets it
         self.assertTrue(env["PYTHONPATH"].startswith(f"{REPO}/verl{':'}{REPO}"))
 
+    def test_sys_2_rollback_stops_and_scores_at_its_request_tag(self):
+        cmd, _ = self.launch("sys_2_rollback")
+        self.assertIn("+actor_rollout_ref.rollout.abstain_tag='<request></request>'", cmd)
+        self.assertIn("+custom_reward_function.reward_kwargs.abstain_tag='<request></request>'", cmd)
+        cmd, _ = self.launch("method_b_abs")
+        self.assertFalse(any("abstain_tag" in a for a in cmd))
+
     def test_rl_method_flag_overrides_the_config(self):
         cmd, _ = self.launch("method_c_self", rl_method_name="method_c_self")
         self.assertIn("+method.name=method_c_self", cmd)
@@ -469,7 +496,7 @@ class SelfAbstentionLaunchTests(unittest.TestCase):
 
     def test_composed_registry_launch_chains_rewards(self):
         cmd, _ = self.launch("abstain_grpo_composed", compose_k=2)
-        self.assertIn("+method.name=system_2_rollback", cmd)
+        self.assertIn("+method.name=sys_2_rollback", cmd)
         self.assertIn("+actor_rollout_ref.rollout.composed_k=2", cmd)
         self.assertIn(f"+custom_reward_function.reward_kwargs.abstain_base_path={COMPOSED_REWARD}", cmd)
         self.assertIn(f"+custom_reward_function.reward_kwargs.base_reward_path={COUNTDOWN_REWARD}", cmd)
@@ -544,6 +571,36 @@ class AbstainSftMaskTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tokenize_with_abstain_mask("<abstain> then more", self.CharTokenizer())
 
+    def test_sys_2_rollback_trains_the_whole_cut_attempt(self):
+        from pipeline.core.utils import tokenize_with_abstain_mask
+        text = "tried\n\n<request></request>"
+        tokens, mask = tokenize_with_abstain_mask(text, self.CharTokenizer(), "<request></request>",
+                                                  train_attempt=True)
+        self.assertEqual((len(tokens), mask), (len(text), [1] * len(text)))
+        with self.assertRaises(ValueError):
+            tokenize_with_abstain_mask("tried\n\n<abstain>", self.CharTokenizer(), "<request></request>")
+
+
+class HintLoopAbstainTagTests(unittest.TestCase):
+    def ingest(self, text, **config):
+        from verl.workers.rollout.hint_loop import Generation, HintLoop, HintLoopConfig, RolloutState
+
+        def tokenizer(t, add_special_tokens=False):
+            return {"input_ids": [ord(c) for c in t]}
+
+        loop = HintLoop(engine=None, tokenizer=tokenizer, config=HintLoopConfig(max_hints=0, **config))
+        st = RolloutState(index=0, prompt_ids=[1], hints=[])
+        more = loop.ingest(st, Generation(text=text, token_ids=[ord(c) for c in text]))
+        return more, st
+
+    def test_custom_abstain_tag_ends_the_rollout(self):
+        more, st = self.ingest("think\n\n<request></request>", abstain_tag="<request></request>")
+        self.assertEqual((more, st.completed, st.num_hints, st.malformed), (False, True, 0, False))
+
+    def test_without_it_a_request_is_still_served(self):
+        _, st = self.ingest("think\n\n<request></request>")
+        self.assertEqual(st.num_hints, 1)
+
 
 class GeneratorAbstainTests(unittest.TestCase):
     def test_scaffold_lets_the_model_choose_after_think(self):
@@ -566,6 +623,40 @@ class GeneratorAbstainTests(unittest.TestCase):
                                              {"text": "wrong", "finish_reason": "stop"}], Task(), {})
         self.assertEqual((record["pass_rate"], record["correct"], record["hint_level"]), (0.5, True, 2))
         self.assertEqual([s["generation"] for s in record["samples"]], ["right", "wrong"])
+
+
+class Sys2RollbackSftTests(unittest.TestCase):
+    def test_hardest_rows_abstain_and_answer_rows_need_a_correct_sample(self):
+        build = load_module("scripts/build_sys_2_rollback_sft.py", "build_s2r_test").build
+        prefix = {"role": "assistant", "content": "<think>\n"}
+        prompt = lambda tag: [{"role": "user", "content": tag}, prefix]
+        right = {"generation": "a\n\nb</think><answer>1</answer>", "correct": True, "token_count": 5}
+        wrong = {"generation": "a\n\nb\n\nc</think><answer>2</answer>", "correct": False, "token_count": 9}
+        probe = [{"index": i, "source_index": i, "hint_level": 0, "prompt": prompt("hr"), "num_samples": 2,
+                  "pass_rate": rate, "samples": samples}
+                 for i, (rate, samples) in enumerate([(1.0, [right, right]), (0.5, [right, wrong]),
+                                                       (0.0, [wrong, wrong]), (0.0, [wrong, wrong])])]
+        prompts = [{"index": 10 + i, "source_index": i, "hint_level": 0, "prompt": prompt("s2r")}
+                   for i in range(4)]
+        extra = [{"index": 3, "samples": [right]}]
+        out, missing, stats = build(probe, [], prompts, {0: 0.5, 1: 0.5}, "<request></request>", 0)
+        # Rows 2 and 3 are hardest (pass rate 0) and abstain; rows 0 and 1 answer.
+        self.assertEqual(sorted((r["source_index"], r["abstained"]) for r in out),
+                         [(0, False), (1, False), (2, True), (3, True)])
+        self.assertEqual(missing, [])
+        for r in out:
+            self.assertEqual((r["index"], r["prompt"]), (10 + r["source_index"], prompt("s2r")))
+            if r["abstained"]:
+                self.assertTrue(r["generation"].endswith("\n\n<request></request>"))
+                self.assertNotIn("</think>", r["generation"])
+        # With 3 answer rows, row 3 (pass rate 0, ranked after row 2) answers but has no correct
+        # sample until a resampling round supplies one.
+        out, missing, stats = build(probe, [], prompts, {0: 0.75, 1: 0.25}, "<request></request>", 0)
+        self.assertEqual(([r["index"] for r in missing], stats["L0_answer_dropped"]), ([3], 1))
+        out, missing, _ = build(probe, [extra], prompts, {0: 0.75, 1: 0.25}, "<request></request>", 0)
+        self.assertEqual((len(out), missing), (4, []))
+        with self.assertRaises(ValueError):
+            build(probe, [], prompts, {0: 0.5, 2: 0.5}, "<request></request>", 0)
 
 
 if __name__ == "__main__":

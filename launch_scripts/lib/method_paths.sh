@@ -12,7 +12,6 @@ legacy_artifact_name() {
     no_hint_reference) echo baseline ;;
     hint_reference) echo method_ac ;;
     sys_2_continue) echo method_b ;;
-    system_2_rollback) echo method_b_abs ;;
   esac
 }
 

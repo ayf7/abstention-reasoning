@@ -5,6 +5,7 @@ answering. Where that is allowed depends on the method (abstain_position_allowed
 before thinking, while thinking, or after </think>. An allowed <abstain> scores
 abstain_score; one anywhere else scores 0; everything else is scored by the base
 scorer, which may itself be a wrapper (e.g. composed_reward for composed methods).
+The tag is <abstain> unless abstain_tag says otherwise (sys_2_rollback: <request></request>).
 
 The base scorer is always called, even for abstained responses, so every result
 carries the same keys (verl requires a fixed key set per batch); only the fields
@@ -45,9 +46,9 @@ ALLOWED = {
 _BASE_CACHE: dict = {}
 
 
-def abstain_position(response: str) -> str | None:
-    """Where the response's first <abstain> sits: at_start, mid_think or after_think (None: none)."""
-    i = response.find(ABSTAIN_TAG)
+def abstain_position(response: str, tag: str = ABSTAIN_TAG) -> str | None:
+    """Where the response's first `tag` sits: at_start, mid_think or after_think (None: none)."""
+    i = response.find(tag)
     if i < 0:
         return None
     head = response[:i]
@@ -56,12 +57,13 @@ def abstain_position(response: str) -> str | None:
     return "after_think" if "</think>" in head else "mid_think"
 
 
-def apply_abstain(result: dict, response: str, abstain_position_allowed: str, abstain_score: float) -> dict:
+def apply_abstain(result: dict, response: str, abstain_position_allowed: str, abstain_score: float,
+                  abstain_tag: str = ABSTAIN_TAG) -> dict:
     """Overwrite a base result for a response that abstains (allowed: abstain_score; misplaced: 0)."""
     if abstain_position_allowed not in ALLOWED:
         raise ValueError(f"abstain_position_allowed must be one of {sorted(ALLOWED)}, "
                          f"not {abstain_position_allowed!r}")
-    where = abstain_position(response)
+    where = abstain_position(response, abstain_tag)
     allowed = where in ALLOWED[abstain_position_allowed]
     misplaced = where is not None and not allowed
     result["abstained"] = float(allowed)
@@ -110,6 +112,7 @@ def compute_score_abstain(
     abstain_base_name: str = "compute_score",
     abstain_position_allowed: str = "after_think",
     abstain_score: float = 0.5,
+    abstain_tag: str = ABSTAIN_TAG,
     **kwargs,
 ) -> dict:
     """The base score, plus abstain_score where the response abstains as the method allows."""
@@ -117,10 +120,11 @@ def compute_score_abstain(
         raise ValueError("compute_score_abstain needs abstain_base_path")
     result = _call_base(abstain_base_path, abstain_base_name, data_source, solution_str, ground_truth,
                         extra_info, kwargs)
-    return apply_abstain(result, solution_str, abstain_position_allowed, abstain_score)
+    return apply_abstain(result, solution_str, abstain_position_allowed, abstain_score, abstain_tag)
 
 
-_ABSTAIN_KWARGS = ("abstain_base_path", "abstain_base_name", "abstain_position_allowed", "abstain_score")
+_ABSTAIN_KWARGS = ("abstain_base_path", "abstain_base_name", "abstain_position_allowed", "abstain_score",
+                   "abstain_tag")
 
 
 def __getattr__(name: str):

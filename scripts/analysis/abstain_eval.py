@@ -37,9 +37,9 @@ from pipeline.core.method import Method
 ABSTAIN = "<abstain>"
 
 
-def position(generation: str) -> str | None:
-    """Where the first <abstain> sits, or None."""
-    i = generation.find(ABSTAIN)
+def position(generation: str, tag: str = ABSTAIN) -> str | None:
+    """Where the first abstain tag (the method's abstain_tag, default <abstain>) sits, or None."""
+    i = generation.find(tag)
     if i < 0:
         return None
     if not generation[:i].strip():
@@ -53,12 +53,13 @@ def pass_rates(path: str) -> dict[tuple, float]:
 
 
 def report(method: str, path: str, ref: dict[tuple, float], task: str = "leetcode") -> None:
-    allowed = Method.load(method, task).abstain
+    config = Method.load(method, task)
+    allowed, tag = config.abstain, config.abstain_tag
     rows = defaultdict(lambda: defaultdict(float))
     for d in load_json(path)["details"]:
         r, p = rows[d["hint_level"]], ref[d["source_index"], d["hint_level"]]
         for s in d["samples"]:
-            pos = position(s["generation"])
+            pos = position(s["generation"], tag)
             key = "abs" if pos else "ans"
             r["n"] += 1
             r[key] += 1
@@ -77,11 +78,11 @@ def report(method: str, path: str, ref: dict[tuple, float], task: str = "leetcod
               f"{div('pass_ans', 'ans'):>8} {div('ref', 'n'):>8} {div('ref_abs', 'abs'):>7} {div('ref_ans', 'ans'):>7}")
 
 
-def chain(path: str, ref: dict[tuple, float]) -> None:
+def chain(path: str, ref: dict[tuple, float], tag: str = ABSTAIN) -> None:
     cells = defaultdict(dict)  # problem -> level -> (abstain rate, pass rate over all samples)
     for d in load_json(path)["details"]:
         n = len(d["samples"])
-        cells[d["source_index"]][d["hint_level"]] = (sum(position(s["generation"]) is not None for s in d["samples"]) / n,
+        cells[d["source_index"]][d["hint_level"]] = (sum(position(s["generation"], tag) is not None for s in d["samples"]) / n,
                                                      sum(s["correct"] for s in d["samples"]) / n)
     top = max(max(levels) for levels in cells.values())
     acc, final = [], []
@@ -102,8 +103,8 @@ def chain(path: str, ref: dict[tuple, float]) -> None:
     print("reference at fixed level k: " + "  ".join(f"k{k} {v:.3f}" for k, v in enumerate(fixed)))
 
 
-def decisions(path: str, forced: str, lam: float, strength: float = 2.0) -> None:
-    abstain = {(d["source_index"], d["hint_level"]): sum(position(s["generation"]) is not None for s in d["samples"])
+def decisions(path: str, forced: str, lam: float, strength: float = 2.0, tag: str = ABSTAIN) -> None:
+    abstain = {(d["source_index"], d["hint_level"]): sum(position(s["generation"], tag) is not None for s in d["samples"])
                / len(d["samples"]) for d in load_json(path)["details"]}
     passed = {(d["source_index"], d["hint_level"]): np.array([s["correct"] for s in d["samples"]], dtype=float)
               for d in load_json(forced)["details"]}
@@ -156,10 +157,11 @@ def main():
     for arg in args.runs:
         method, paths = arg.split("=", 1)
         path, _, forced = paths.partition(",")
+        tag = Method.load(method, args.task).abstain_tag
         report(method, path, ref, args.task)
-        chain(path, ref)
+        chain(path, ref, tag)
         if forced:
-            decisions(path, forced, args.hint_cost)
+            decisions(path, forced, args.hint_cost, tag=tag)
 
 
 if __name__ == "__main__":

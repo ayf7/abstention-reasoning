@@ -64,17 +64,19 @@ def tokenize_with_response_mask(
 ABSTAIN_TAG = "<abstain>"
 
 
-def tokenize_with_abstain_mask(text: str, tokenizer) -> tuple[list[int], list[int]]:
-    """Tokenize an abstain completion with everything before the final <abstain> masked.
+def tokenize_with_abstain_mask(text: str, tokenizer, tag: str = ABSTAIN_TAG,
+                               train_attempt: bool = False) -> tuple[list[int], list[int]]:
+    """Tokenize an abstain completion, which must end with `tag`.
 
-    The text before <abstain> is a failed attempt the model should not imitate;
-    only the decision to abstain is trained.
+    By default everything before the tag is masked: it is a failed attempt the model
+    should not imitate, and only the decision to abstain is trained. With
+    train_attempt (sys_2_rollback) the whole completion is trained.
     """
-    head, tag, tail = text.rpartition(ABSTAIN_TAG)
-    if not tag or tail.strip():
-        raise ValueError("abstained record must end with <abstain>")
+    head, found, tail = text.rpartition(tag)
+    if not found or tail.strip():
+        raise ValueError(f"abstained record must end with {tag}")
     tokens, mask = [], []
-    for segment, value in ((head, 0), (tag, 1)):
+    for segment, value in ((head, int(train_attempt)), (found, 1)):
         ids = tokenizer.encode(segment, add_special_tokens=False)
         tokens.extend(ids)
         mask.extend([value] * len(ids))

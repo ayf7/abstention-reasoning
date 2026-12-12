@@ -9,6 +9,7 @@ import yaml
 
 from pipeline.core.method_names import (HINT_REFERENCE, canonical_method_name,
                                          legacy_artifact_name)
+from pipeline.core.utils import ABSTAIN_TAG
 
 
 # Repo root, derived from this file's location: <repo>/pipeline/core/method.py.
@@ -100,6 +101,8 @@ class Method:
       rl_params (e.g. lengths sized for code rather than math), then explicit CLI flags.
       Methods without one (method_e/f, hint) run verl's built-in PPO loop.
     - abstain: Where the model may write <abstain>: before_think, mid_think or after_think.
+    - abstain_tag: The tag the model writes to abstain (default <abstain>); sys_2_rollback
+      writes <request></request>, a hint request that is never answered.
 
     Methods also provide auto-derived artifact paths based on task and method name.
     """
@@ -130,6 +133,7 @@ class Method:
     rl_params: dict[str, Any] = field(default_factory=dict)
     abstain: str | None = None  # Where the method may write <abstain>: "before_think",
                                 # "mid_think" or "after_think". None: it never abstains.
+    abstain_tag: str = ABSTAIN_TAG
     # RL settings the config file sets itself, by RL method parameter name; a registered
     # method's own default stands for the rest.
     rl_settings: dict[str, Any] = field(default_factory=dict)
@@ -225,6 +229,8 @@ class Method:
         # file it sits in would be a second source of truth for all three.
         if data.get("abstain") not in (None, "before_think", "mid_think", "after_think"):
             raise ValueError(f"{config_path}: abstain must be before_think, mid_think or after_think")
+        if data.get("abstain_tag") is not None and data.get("abstain") is None:
+            raise ValueError(f"{config_path}: abstain_tag needs abstain")
         if data.get("rl_params") and not data.get("rl_method"):
             raise ValueError(f"{config_path}: rl_params needs rl_method")
         return cls(
@@ -247,6 +253,7 @@ class Method:
             rl_method=data.get("rl_method"),
             rl_params=data.get("rl_params") or {},
             abstain=data.get("abstain"),
+            abstain_tag=data.get("abstain_tag") or ABSTAIN_TAG,
             rl_settings={_RL_SETTING_KEYS[k]: data[k] for k in _RL_SETTING_KEYS if k in data},
             legacy_name=legacy_artifact_name(config_path.stem),
         )

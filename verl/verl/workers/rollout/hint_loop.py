@@ -196,6 +196,9 @@ class HintLoopConfig:
     decide_after_think: bool = False
     # No assistant prefix (abstain before_think): the response opens <think> itself.
     opens_think: bool = False
+    # Abstaining with a tag other than <abstain> (sys_2_rollback: <request></request>): the
+    # tag ends the rollout instead of being served as a hint request.
+    abstain_tag: Optional[str] = None
 
     @property
     def num_answers(self) -> int:
@@ -352,6 +355,10 @@ class HintLoop:
             self._sample_log(8, lambda: (
                 f"\n!!! MODEL GENERATED </response> !!!\n"
                 f"Output text (last 500 chars): {text[-500:]!r}"))
+            return False
+
+        if self.config.abstain_tag and self.config.abstain_tag in text:
+            st.completed = True
             return False
 
         if "</request>" in text:

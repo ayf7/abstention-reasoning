@@ -1,0 +1,153 @@
+"""Build sys_2_rollback's SFT set (abstain mix) from a probe of the SFT prompts.
+
+    python scripts/build_sys_2_rollback_sft.py PROBE.json PROMPTS.json OUT.json --task countdown \
+        --hint-mix 0:0.7,1:0.3 [--extra RESAMPLE_1.json ...] \
+        [--resample-out RESAMPLE_PROMPTS.json --probe-prompts PROBE_PROMPTS.json]
+
+PROBE.json is `generate --method hint_reference --sample-strategy all --num-samples 8` over the
+hint_reference prompts of the split: one record per (problem, hint level) row, holding its
+samples. PROMPTS.json is the split's sys_2_rollback prompts (same rows, same assistant prefix).
+
+Every row is ranked by difficulty -- pass rate ascending, then mean sample length descending
+-- and --hint-mix ("0:0.7,1:0.3") splits the ranking: the hardest share (key 1) abstains, the
+rest (key 0) answer. Both get the sys_2_rollback prompt; no hint is ever supplied.
+
+- key 0: a random correct sample.
+- key 1: a random failed sample that ran (leetcode verdict not MALFORMED), cut after a random
+  paragraph break of its thinking and followed by the method's abstain tag
+  (<request></request>); marked abstained.
+
+Rows without a usable sample are dropped and counted. --extra adds samples from resampling
+runs (merged into their rows by index); the ranking always comes from PROBE.json alone, so it
+does not move between rounds. --resample-out writes the probe prompts (--probe-prompts, the
+hint_reference prompts PROBE.json was generated from) of the key-0 rows that still lack a correct
+sample, for the next resampling round (empty when none do).
+"""
+
+import argparse
+import random
+import re
+from collections import Counter
+from pathlib import Path
+
+from pipeline.core.hint_schedule import DifficultyProfile, parse_hint_mix, schedule_by_mix
+from pipeline.core.io import load_json, save_json
+from pipeline.core.method import Method
+
+METHOD = "sys_2_rollback"
+_PARAGRAPH = re.compile(r"\n\n(?=\S)")
+
+
+def profile_of(records: list[dict]) -> DifficultyProfile:
+    """Pass rate and mean sample length per row index."""
+    rates, effort = {}, {}
+    for r in records:
+        rates[r["index"]] = float(r["pass_rate"])
+        lengths = [s["token_count"] for s in r["samples"] if s.get("token_count")]
+        if lengths:
+            effort[r["index"]] = sum(lengths) / len(lengths)
+    return DifficultyProfile(num_samples=max(r["num_samples"] for r in records), pass_rates=rates, effort=effort)
+
+
+def assistant_prefix(prompt: list[dict]) -> str:
+    return prompt[-1]["content"] if prompt[-1]["role"] == "assistant" else ""
+
+
+def regenerate(generation: str, old_prompt: list[dict], new_prompt: list[dict]) -> str:
+    """A generation re-split at the new prompt's assistant prefix."""
+    response = assistant_prefix(old_prompt) + generation
+    prefix = assistant_prefix(new_prompt)
+    if not response.startswith(prefix):
+        raise ValueError(f"response does not start with {prefix!r}")
+    return response[len(prefix):]
+
+
+def ran(sample: dict) -> bool:
+    return (sample.get("metadata") or {}).get("verdict") != "MALFORMED"
+
+
+def cut_points(generation: str) -> list[int]:
+    """Ends of the paragraph breaks inside the thinking, where an abstain tag can start."""
+    thinking = generation.partition("</think>")[0]
+    return [m.end() for m in _PARAGRAPH.finditer(thinking)]
+
+
+def build(probe: list[dict], extras: list[list[dict]], prompts: list[dict], mix: dict[int, float],
+          tag: str, seed: int) -> tuple[list[dict], list[dict], Counter]:
+    """(SFT rows, probe records of key-0 rows lacking a correct sample, stats)."""
+    if set(mix) - {0, 1}:
+        raise ValueError(f"hint mix keys must be 0 (answer) and 1 (abstain), got {sorted(mix)}")
+    schedule = schedule_by_mix(probe, profile_of(probe), mix)
+    samples = {r["index"]: list(r["samples"]) for r in probe}
+    for records in extras:
+        for r in records:
+            samples[r["index"]].extend(r["samples"])
+    by_row = {(p["source_index"], p["hint_level"]): p for p in prompts}
+
+    rng = random.Random(seed)
+    out, missing, stats = [], [], Counter()
+    for record in sorted(probe, key=lambda r: r["index"]):
+        abstain = schedule[record["index"]] == 1
+        pool = samples[record["index"]]
+        if abstain:
+            pool = [s for s in pool if not s["correct"] and ran(s)]
+        else:
+            pool = [s for s in pool if s["correct"]]
+        target = by_row[record["source_index"], record["hint_level"]]
+        sample, generation = None, None
+        if abstain:
+            cuttable = [(s, g, points) for s in pool
+                        for g in [regenerate(s["generation"], record["prompt"], target["prompt"])]
+                        for points in [cut_points(g)] if points]
+            if cuttable:
+                sample, g, points = rng.choice(cuttable)
+                generation = g[:rng.choice(points)] + tag
+        elif pool:
+            sample = rng.choice(pool)
+            generation = regenerate(sample["generation"], record["prompt"], target["prompt"])
+        key = f"L{record['hint_level']}_{'abstain' if abstain else 'answer'}"
+        if sample is None:
+            stats[f"{key}_dropped"] += 1
+            if not abstain:
+                missing.append(record)
+            continue
+        row = {k: v for k, v in record.items() if k != "samples"}
+        row.update({k: v for k, v in sample.items() if k != "generation"})
+        row.update(index=target["index"], prompt=target["prompt"], generation=generation,
+                   correct=not abstain, abstained=abstain)
+        out.append(row)
+        stats[key] += 1
+    return out, missing, stats
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("probe", type=Path, help="hint_reference --sample-strategy all probe of the split")
+    ap.add_argument("prompts", type=Path, help="the split's sys_2_rollback prompts")
+    ap.add_argument("output", type=Path)
+    ap.add_argument("--task", required=True, help="task whose sys_2_rollback config gives the abstain tag")
+    ap.add_argument("--hint-mix", default="0:0.7,1:0.3", help="shares answering (0) and abstaining (1)")
+    ap.add_argument("--extra", type=Path, nargs="*", default=[], help="resampling outputs to merge in")
+    ap.add_argument("--resample-out", type=Path,
+                    help="write the probe prompts of key-0 rows still lacking a correct sample here")
+    ap.add_argument("--probe-prompts", type=Path, help="the prompts PROBE.json was generated from")
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+    if args.resample_out is not None and args.probe_prompts is None:
+        ap.error("--resample-out needs --probe-prompts")
+
+    tag = Method.load(METHOD, args.task).abstain_tag
+    probe = load_json(args.probe)
+    out, missing, stats = build(probe, [load_json(p) for p in args.extra], load_json(args.prompts),
+                                parse_hint_mix(args.hint_mix), tag, args.seed)
+    save_json(args.output, out)
+    print(f"{METHOD}: {len(out)} examples ({sum(r['abstained'] for r in out)} abstain) -> {args.output}")
+    print(dict(sorted(stats.items())))
+    if args.resample_out is not None:
+        wanted = {r["index"] for r in missing}
+        save_json(args.resample_out, [p for p in load_json(args.probe_prompts) if p["index"] in wanted])
+        print(f"{len(missing)} answer rows lack a correct sample -> {args.resample_out}")
+
+
+if __name__ == "__main__":
+    main()

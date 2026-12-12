@@ -21,7 +21,8 @@ REGISTRY = {}
 
 # Pre-rename RL method names (see pipeline/core/method_names.py), accepted by apply().
 LEGACY_NAMES = {"baseline": "no_hint_reference", "method_ac": "hint_reference",
-                "method_b": "sys_2_continue", "abstain_grpo": "system_2_rollback"}
+                "method_b": "sys_2_continue", "abstain_grpo": "sys_2_rollback",
+                "system_2_rollback": "sys_2_rollback"}
 
 # Parameter name -> the verl config keys it sets.
 ENGINE = {

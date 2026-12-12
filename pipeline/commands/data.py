@@ -20,6 +20,7 @@ HINT_LEVEL_DECAY = 0.7
 
 from pipeline.core.io import is_parquet_prompts_path, json_exists, load_json, load_prompts, save_json, save_parquet
 from pipeline.core.method import TASKS_ROOT, Method, get_primitives_path, partition_path, resolve_data_name, resolve_models_name
+from pipeline.core.method_names import SYS_2_ROLLBACK
 from pipeline.tasks import get_task
 
 
@@ -370,7 +371,9 @@ def _create_prompts_single(
     uses_fixed_hint_levels = method is not None and method.fixed_hint_levels
     # Self-abstention trains on whole hint chains: every level of a problem, kept
     # together in a batch (data.group_size), so every problem needs every level.
-    whole_chains = method is not None and method.abstain is not None
+    # sys_2_rollback scores each (problem, level) prompt on its own, so it takes
+    # hint_reference's levels instead.
+    whole_chains = method is not None and method.abstain is not None and method.name != SYS_2_ROLLBACK
     if uses_fixed_hint_levels and num_hints is None:
         raise ValueError(f"{method.name} requires --num-hints")
     if uses_fixed_hint_levels and num_hints is not None and num_hints < 0:

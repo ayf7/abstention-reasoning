@@ -125,16 +125,17 @@ def compute_score_abstain(
     format_score=0.1,
     forced=None,
     forced_penalty=0.0,
+    abstain_tag=_abstain.ABSTAIN_TAG,
     **kwargs,
 ):
-    """compute_score, plus abstain_score for a response that writes <abstain> where the method
-    abstains (abstain_position_allowed). Abstaining is not charged forced_penalty: a rollout
+    """compute_score, plus abstain_score for a response that writes <abstain> (abstain_tag) where
+    the method abstains (abstain_position_allowed). Abstaining is not charged forced_penalty: a rollout
     whose thinking ran out and then abstained (method_c_self) did not answer. An <abstain>
     anywhere else scores as the answer it is not: 0."""
     scores = compute_score(data_sources, solution_strs, ground_truths, extra_infos, uids,
                            format_score=format_score, forced=forced, forced_penalty=forced_penalty)
     for sc, s in zip(scores, solution_strs):
-        _abstain.apply_abstain(sc, s, abstain_position_allowed, abstain_score)
+        _abstain.apply_abstain(sc, s, abstain_position_allowed, abstain_score, abstain_tag)
         sc["correct"] = float(sc["correct"])
     return scores
 

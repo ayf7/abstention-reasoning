@@ -10,8 +10,8 @@ from pathlib import Path
 
 from pipeline.core.io import json_exists, load_json, load_parquet_shards, save_json
 from pipeline.core.method import Method, resolve_data_name, resolve_models_name
-from pipeline.core.method_names import HINT_REFERENCE, canonical_rl_method_name
-from pipeline.core.utils import model_short_name as _get_model_short_name
+from pipeline.core.method_names import HINT_REFERENCE, SYS_2_ROLLBACK, canonical_rl_method_name
+from pipeline.core.utils import ABSTAIN_TAG, model_short_name as _get_model_short_name
 from pipeline.tasks import get_task
 
 
@@ -399,6 +399,8 @@ def train_sft(
     # completion_only_loss=True, the prompt's mask bits carrying the
     # --completion-only-loss choice instead.
     mask_abstained = any(ex.get("abstained", False) for ex in filtered_examples)
+    # sys_2_rollback trains the attempt before its <request></request> too, not just the tag.
+    train_abstain_attempt = method is not None and method.name == SYS_2_ROLLBACK
     if mask_abstained and mask_response_tokens:
         raise ValueError("abstained records with mask_response_tokens are not supported")
 
@@ -409,6 +411,7 @@ def train_sft(
             from pipeline.core.utils import tokenize_with_abstain_mask
 
             prompt_bit = 0 if completion_only_loss else 1
+            abstain_tag = method.abstain_tag if method is not None else ABSTAIN_TAG
             for ex in examples:
                 messages = ex["prompt"]
                 if messages and messages[-1]["role"] == "assistant":
@@ -421,7 +424,8 @@ def train_sft(
                 completion = assistant_prefix + ex["generation"]
                 prompt_tokens = tokenizer.encode(prompt, add_special_tokens=False)
                 if ex.get("abstained", False):
-                    completion_tokens, mask = tokenize_with_abstain_mask(completion, tokenizer)
+                    completion_tokens, mask = tokenize_with_abstain_mask(
+                        completion, tokenizer, abstain_tag, train_attempt=train_abstain_attempt)
                 else:
                     # EOS as TRL appends to plain completions; <abstain> is a stop string instead.
                     completion_tokens = tokenizer.encode(completion, add_special_tokens=False)
@@ -496,7 +500,9 @@ def train_sft(
         return formatted
 
     print("Formatting for SFT...")
-    if mask_abstained:
+    if mask_abstained and train_abstain_attempt:
+        print(f"  Training whole responses of {num_abstained} abstained examples")
+    elif mask_abstained:
         print(f"  Training only <abstain> in {num_abstained} abstained examples")
     if mask_response_tokens:
         print("  Using segmented tokenization for response masking")
@@ -1628,6 +1634,12 @@ def train_rl(
     if (abstain_position is not None and not rl_method
             and reward_function_name == "compute_score_abstain"):
         reward_kwargs.setdefault("abstain_position_allowed", abstain_position)
+    # A method abstaining with its own tag (sys_2_rollback: <request></request>) is scored,
+    # and its rollouts stopped, at that tag; the rest keep <abstain>.
+    abstain_tag = (method.abstain_tag if abstain_position is not None and method.abstain_tag != ABSTAIN_TAG
+                   else None)
+    if abstain_tag is not None:
+        reward_kwargs["abstain_tag"] = abstain_tag
 
     # A registered method takes the scorer settings it declares as parameters, and
     # writes them into the reward kwargs itself.
@@ -1813,6 +1825,8 @@ def train_rl(
             cmd.append(f'+data.runtime_assistant_prefix="{escaped_prefix}"')
     if abstain_position is not None:
         cmd.append(f"+actor_rollout_ref.rollout.abstain={abstain_position}")
+    if abstain_tag is not None:
+        cmd.append(f"+actor_rollout_ref.rollout.abstain_tag='{abstain_tag}'")
 
     # vLLM rollout (verl's default backend and default sync mode; the SGLang
     # backend and the async rollout modes were never used by any recorded run).
@@ -1841,6 +1855,8 @@ def train_rl(
     # Use + prefix to add new config keys
     if reward_kwargs:
         for key, value in reward_kwargs.items():
+            if isinstance(value, str) and "<" in value:
+                value = f"'{value}'"  # Hydra only parses a tag such as abstain_tag quoted
             cmd.append(f"+custom_reward_function.reward_kwargs.{key}={value}")
 
     if task.rl_reward_manager is not None:
