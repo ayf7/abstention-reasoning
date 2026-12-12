@@ -41,6 +41,7 @@ class PipelineLauncherTests(unittest.TestCase):
                 "no_hint_reference": "run_pipeline_no_hint_reference.sh",
                 "hint_reference": "run_pipeline_hint_reference.sh",
                 "sys_2_rollback": "run_pipeline_sys_2_rollback.sh",
+                "sys_1_joint": "run_pipeline_sys_1_joint.sh",
             }[method]
             values = (
                 task, model, "Qwen/Qwen3-4B-Base",
@@ -329,3 +330,67 @@ class RollbackPipelineLauncherTests(unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("-m\n", result.stdout)
+
+
+class Sys1JointPipelineLauncherTests(unittest.TestCase):
+    launch = PipelineLauncherTests.launch
+
+    def test_all_stages_use_joint_artifacts_and_reference_initialization_across_tasks(self):
+        for task, data_name in (("math", "math_o3"), ("countdown", "countdown_o2"), ("leetcode", "leetcode_o3")):
+            init = f"models/{data_name}/hint_reference_rl/reference/model"
+            with self.subTest(task=task):
+                commands = self.launch(
+                    "sys_1_joint", "INIT_RUN_ID=reference", "RESAMPLE_ROUNDS=0",
+                    "PIPELINE=create_prompts,sft_generate,train_sft,train_rl,evaluate",
+                    task=task, data_name=data_name, existing=(init,), all_commands=True,
+                )
+                creates = [c for c in commands if c[2] == "create_prompts"]
+                self.assertEqual([c[c.index("--method") + 1] for c in creates],
+                                 ["sys_1_joint", "hint_reference", "hint_reference"])
+                builders = [c for c in commands if c[1] == "scripts.build_sys_2_rollback_sft"]
+                self.assertEqual(len(builders), 2)
+                for split, builder in zip(("sft_train", "sft_val"), builders):
+                    self.assertEqual(builder[builder.index("--method") + 1], "sys_1_joint")
+                    self.assertEqual(builder[4],
+                                     f"data/{data_name}/sft_datasets/{split}__sys_1_joint__abstainmix-qwen3-14b.json")
+                    self.assertEqual(builder[builder.index("--hint-mix") + 1], "0:0.7,1:0.3")
+                sft = next(c for c in commands if c[2] == "train_sft")
+                rl = next(c for c in commands if c[2] == "train_rl")
+                ev = next(c for c in commands if c[2] == "evaluate")
+                dated = "12_04-sys_1_joint-qwen3-4b"
+                self.assertEqual(sft[sft.index("--base-model") + 1], init)
+                self.assertEqual(sft[sft.index("--dataset") + 1], builders[0][4])
+                self.assertEqual(sft[sft.index("--eval-dataset") + 1], builders[1][4])
+                self.assertEqual(rl[rl.index("--sft-model") + 1],
+                                 f"models/{data_name}/sys_1_joint_sft/{dated}/model")
+                self.assertEqual(rl[rl.index("--experiment-name") + 1], f"{dated}_r0.5")
+                self.assertEqual(ev[ev.index("--run-id") + 1], f"{dated}_r0.5")
+                self.assertEqual(ev[ev.index("--model") + 1], "rl")
+
+    def test_independent_run_overrides_and_reward_reach_rl_and_evaluation(self):
+        commands = self.launch(
+            "sys_1_joint", "RUN_ID_SFT=old-sft", "RUN_ID_RL=chosen-rl", "ABSTAIN_SCORE=0.7",
+            "PIPELINE=train_rl,evaluate",
+        )
+        rl, ev = commands["train_rl"], commands["evaluate"]
+        self.assertEqual(rl[rl.index("--sft-model") + 1], "models/math_o3/sys_1_joint_sft/old-sft/model")
+        self.assertEqual(rl[rl.index("--reward-kwargs") + 1], "abstain_score=0.7")
+        self.assertEqual(rl[rl.index("--experiment-name") + 1], "chosen-rl")
+        self.assertEqual(ev[ev.index("--run-id") + 1], "chosen-rl")
+        args = self.launch("sys_1_joint", "RUN_ID_RL=existing", "PIPELINE=evaluate")["evaluate"]
+        self.assertEqual(args[args.index("--run-id") + 1], "existing")
+
+    def test_reference_prerequisites_fail_before_running_any_stage(self):
+        for extra in ((), ("INIT_RUN_ID=missing",)):
+            with self.subTest(extra=extra):
+                result = self.launch("sys_1_joint", *extra, "PIPELINE=create_prompts,train_sft", check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("hint_reference", result.stderr)
+                self.assertNotIn("-m\n", result.stdout)
+        init = "models/reference-data/hint_reference_rl/reference/model"
+        sft = self.launch(
+            "sys_1_joint", "INIT_RUN_ID=reference", "INIT_DATA_NAME=reference-data", "PIPELINE=train_sft",
+            model="qwen2.5-3b", existing=(init,),
+        )["train_sft"]
+        self.assertEqual(sft[sft.index("--base-model") + 1], init)
+        self.assertNotIn("--strip-think-tokens", sft)

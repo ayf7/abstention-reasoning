@@ -1,0 +1,193 @@
+#!/bin/bash
+# sys_1_joint: fixed-reward GRPO with joint before-thinking abstention and solving.
+#   create_prompts -> sft_generate -> train_sft -> train_rl -> evaluate
+# Correct = 1, abstain = ABSTAIN_SCORE (default 0.5), well-formed wrong = 0.1, malformed = 0.
+# Abstention is ONLY <request></request>, before <think>; no hint is ever served.
+# SFT uses hint_reference probes: hardest HINT_MIX[1] rows become request-only
+# targets if a failed attempt exists, remaining rows use a correct attempt.
+# SFT starts from a trained hint_reference RL checkpoint.
+#
+# Usage: bash launch_scripts/run_pipeline_sys_1_joint.sh KEY=VALUE ...
+# Required: TASK=math|countdown|leetcode MODEL=SHORT_NAME HF_MODEL=HF_ID DATA_NAME=NAME
+# Required with train_sft: INIT_RUN_ID=ID (hint_reference RL folder).
+# Optional:
+#   INIT_DATA_NAME=NAME    initialization namespace (default: DATA_NAME)
+#   PIPELINE=STAGES        comma-separated stages above (default: train_rl)
+#   ABSTAIN_SCORE=N        fixed abstention reward (default: 0.5)
+#   GEN_MODEL=HF_ID        SFT teacher (default: Qwen/Qwen3-14B)
+#   GPUS=N                 generation/evaluation data-parallel size (default: 1)
+#   NUM_HINTS=N            hint levels above zero (default: 5)
+#   HINT_MIX=SPEC          answer/abstain shares (default: 0:0.7,1:0.3)
+#   RESAMPLE_ROUNDS=N      extra attempts for answer rows (default: 3)
+#   RUN_ID_SFT=ID          SFT folder (default: MM_DD-sys_1_joint-<MODEL>)
+#   RUN_ID_RL=ID           RL/eval folder (default: MM_DD-sys_1_joint-<MODEL>_r<score>)
+# Run IDs are pinned independently at startup. For later train_rl/evaluate-only
+# invocations, explicitly supply the existing RUN_ID_SFT/RUN_ID_RL respectively.
+# Data: data/<DATA_NAME>/sft_datasets/<split>__sys_1_joint__abstainmix-<teacher>.json
+# Checkpoints: models/<DATA_NAME>/sys_1_joint_{sft,rl}/<run_id>/model
+
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
+
+usage() { sed -n '2,/^$/p' "$0" >&2; exit 1; }
+
+TASK=""
+MODEL=""
+HF_MODEL=""
+DATA_NAME=""
+INIT_RUN_ID=""
+INIT_DATA_NAME=""
+PIPELINE="train_rl"
+ABSTAIN_SCORE=0.5
+GPUS=1
+GEN_MODEL="Qwen/Qwen3-14B"
+NUM_HINTS=5
+HINT_MIX="0:0.7,1:0.3"
+RESAMPLE_ROUNDS=3
+RUN_ID_SFT=""
+RUN_ID_RL=""
+for arg in "$@"; do
+  if [[ "${arg}" != *=* ]]; then
+    echo "Expected KEY=VALUE, got: ${arg}" >&2
+    usage
+  fi
+  key="${arg%%=*}"
+  value="${arg#*=}"
+  case "${key^^}" in
+    TASK) TASK="${value}" ;;
+    MODEL) MODEL="${value}" ;;
+    HF_MODEL) HF_MODEL="${value}" ;;
+    DATA_NAME) DATA_NAME="${value}" ;;
+    INIT_RUN_ID) INIT_RUN_ID="${value}" ;;
+    INIT_DATA_NAME) INIT_DATA_NAME="${value}" ;;
+    PIPELINE) PIPELINE="${value}" ;;
+    ABSTAIN_SCORE) ABSTAIN_SCORE="${value}" ;;
+    GPUS) GPUS="${value}" ;;
+    GEN_MODEL) GEN_MODEL="${value}" ;;
+    NUM_HINTS) NUM_HINTS="${value}" ;;
+    HINT_MIX) HINT_MIX="${value}" ;;
+    RESAMPLE_ROUNDS) RESAMPLE_ROUNDS="${value}" ;;
+    RUN_ID_SFT) RUN_ID_SFT="${value}" ;;
+    RUN_ID_RL) RUN_ID_RL="${value}" ;;
+    *) echo "Unknown option: ${arg}" >&2; usage ;;
+  esac
+done
+for required in TASK MODEL HF_MODEL DATA_NAME; do
+  if [[ -z "${!required}" ]]; then
+    echo "Missing required ${required}=..." >&2
+    usage
+  fi
+done
+case "${TASK}" in
+  math|countdown|leetcode) ;;
+  *) echo "Unsupported task: ${TASK} (expected math, countdown, leetcode)" >&2; exit 1 ;;
+esac
+
+METHOD="sys_1_joint"
+INIT_DATA_NAME="${INIT_DATA_NAME:-${DATA_NAME}}"
+TODAY="$(date +%m_%d)"
+RUN_ID_SFT="${RUN_ID_SFT:-${TODAY}-${METHOD}-${MODEL}}"
+RUN_ID_RL="${RUN_ID_RL:-${TODAY}-${METHOD}-${MODEL}_r${ABSTAIN_SCORE}}"
+STEPS=(create_prompts sft_generate train_sft train_rl evaluate)
+IFS=',' read -ra REQUESTED <<< "${PIPELINE}"
+for step in "${REQUESTED[@]}"; do
+  if [[ " ${STEPS[*]} " != *" ${step} "* ]]; then
+    echo "Unknown pipeline step: ${step} (expected: ${STEPS[*]})" >&2
+    exit 1
+  fi
+done
+wants() { [[ ",${PIPELINE}," == *",$1,"* ]]; }
+
+PROMPTS_DIR="data/${DATA_NAME}/problems_with_format"
+DS_DIR="data/${DATA_NAME}/sft_datasets"
+PROBE_DIR="data/${DATA_NAME}/.scratch/${METHOD}_probe"
+GEN_MODEL_SHORT="${GEN_MODEL##*/}"
+SFT_SUFFIX="abstainmix-${GEN_MODEL_SHORT,,}"
+STRIP_THINK=""
+if [[ "${MODEL,,}" == *qwen3* ]]; then
+  STRIP_THINK="--strip-think-tokens"
+fi
+
+echo "=== ${METHOD} pipeline: ${PIPELINE} | task=${TASK} data=${DATA_NAME} model=${MODEL} (${HF_MODEL}) abstain_score=${ABSTAIN_SCORE}"
+echo "=== SFT data: ${DS_DIR}/{sft_train,sft_val}__${METHOD}__${SFT_SUFFIX}.json (GEN_MODEL=${GEN_MODEL})"
+if wants train_sft; then
+  if [[ -z "${INIT_RUN_ID}" ]]; then
+    echo "train_sft needs INIT_RUN_ID=<hint_reference RL run folder> under models/${INIT_DATA_NAME}/" >&2
+    exit 1
+  fi
+  INIT_MODEL="$(method_model_path "${INIT_DATA_NAME}" hint_reference rl "${INIT_RUN_ID}")"
+  if [[ ! -e "${INIT_MODEL}" ]]; then
+    echo "No hint_reference RL model at ${INIT_MODEL}; run run_pipeline_hint_reference.sh through train_rl first" >&2
+    exit 1
+  fi
+  echo "=== train_sft starts from ${INIT_MODEL}"
+fi
+if wants train_rl; then
+  echo "=== train_rl starts from $(method_model_path "${DATA_NAME}" "${METHOD}" sft "${RUN_ID_SFT}")"
+fi
+if wants evaluate; then
+  echo "=== evaluate loads $(method_model_path "${DATA_NAME}" "${METHOD}" rl "${RUN_ID_RL}")"
+fi
+
+if wants create_prompts; then
+  python -m pipeline create_prompts --task "${TASK}" --method "${METHOD}" --split all \
+    --num-hints "${NUM_HINTS}" --data-name "${DATA_NAME}"
+  for SPLIT in sft_train sft_val; do
+    python -m pipeline create_prompts --task "${TASK}" --method hint_reference --split "${SPLIT}" \
+      --num-hints "${NUM_HINTS}" --data-name "${DATA_NAME}" --output "${PROBE_DIR}"
+  done
+fi
+
+if wants sft_generate; then
+  for SPLIT in sft_train sft_val; do
+    PROBE_PROMPTS="${PROBE_DIR}/${SPLIT}__hint_reference.json"
+    PROBE="${PROBE_DIR}/${SPLIT}__probe.json"
+    OUT="${DS_DIR}/${SPLIT}__${METHOD}__${SFT_SUFFIX}.json"
+    python -m pipeline generate --task "${TASK}" --method hint_reference --async \
+      --model "${GEN_MODEL}" --split "${SPLIT}" --prompts "${PROBE_PROMPTS}" \
+      --output "${PROBE}" --num-samples 8 --sample-strategy all \
+      --data-parallel-size "${GPUS}" --data-name "${DATA_NAME}"
+    EXTRA=()
+    for ((ROUND = 0; ; ROUND++)); do
+      RESAMPLE_PROMPTS="${PROBE_DIR}/${SPLIT}__resample_prompts_${ROUND}.json"
+      python -m scripts.build_sys_2_rollback_sft "${PROBE}" "${PROMPTS_DIR}/${SPLIT}__${METHOD}.json" "${OUT}" \
+        --task "${TASK}" --method "${METHOD}" --hint-mix "${HINT_MIX}" ${EXTRA[@]+--extra "${EXTRA[@]}"} \
+        --resample-out "${RESAMPLE_PROMPTS}" --probe-prompts "${PROBE_PROMPTS}"
+      if (( ROUND >= RESAMPLE_ROUNDS )) || [[ "$(python -c 'import json, sys; print(len(json.load(open(sys.argv[1]))))' "${RESAMPLE_PROMPTS}")" == 0 ]]; then
+        break
+      fi
+      RESAMPLE="${PROBE_DIR}/${SPLIT}__resample_${ROUND}.json"
+      python -m pipeline generate --task "${TASK}" --method hint_reference --async \
+        --model "${GEN_MODEL}" --split "${SPLIT}" --prompts "${RESAMPLE_PROMPTS}" \
+        --output "${RESAMPLE}" --num-samples 8 --sample-strategy all --seed $((ROUND + 1)) \
+        --data-parallel-size "${GPUS}" --data-name "${DATA_NAME}"
+      EXTRA+=("${RESAMPLE}")
+    done
+  done
+fi
+
+if wants train_sft; then
+  python -m pipeline train_sft --task "${TASK}" --method "${METHOD}" \
+    --run-id "${RUN_ID_SFT}" --experiment-name "${RUN_ID_SFT}" \
+    --base-model "${INIT_MODEL}" --data-name "${DATA_NAME}" \
+    --dataset "$(method_artifact_path "${DS_DIR}" sft_train "${METHOD}" "${SFT_SUFFIX}" .json)" \
+    --eval-dataset "$(method_artifact_path "${DS_DIR}" sft_val "${METHOD}" "${SFT_SUFFIX}" .json)" \
+    ${STRIP_THINK}
+fi
+
+if wants train_rl; then
+  python -m pipeline train_rl --task "${TASK}" --method "${METHOD}" \
+    --run-id "${RUN_ID_SFT}" --experiment-name "${RUN_ID_RL}" \
+    --sft-model "$(method_model_path "${DATA_NAME}" "${METHOD}" sft "${RUN_ID_SFT}")" \
+    --data-name "${DATA_NAME}" --overwrite \
+    --reward-kwargs abstain_score="${ABSTAIN_SCORE}" \
+    --override actor_rollout_ref.rollout.val_kwargs.do_sample=True \
+               actor_rollout_ref.rollout.val_kwargs.temperature=1 \
+               actor_rollout_ref.rollout.val_kwargs.n=1
+fi
+
+if wants evaluate; then
+  python -m pipeline evaluate --task "${TASK}" --method "${METHOD}" --run-id "${RUN_ID_RL}" \
+    --data-name "${DATA_NAME}" --model rl \
+    --data-parallel-size "${GPUS}" --async --num-samples 10
+fi

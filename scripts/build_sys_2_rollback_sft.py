@@ -22,6 +22,9 @@ runs (merged into their rows by index); the ranking always comes from PROBE.json
 does not move between rounds. --resample-out writes the probe prompts (--probe-prompts, the
 hint_reference prompts PROBE.json was generated from) of the key-0 rows that still lack a correct
 sample, for the next resampling round (empty when none do).
+
+With --method sys_1_joint, abstention is just the request tag, before any thinking.
+A failed sample is still required, but no paragraph break is needed.
 """
 
 import argparse
@@ -73,7 +76,7 @@ def cut_points(generation: str) -> list[int]:
 
 
 def build(probe: list[dict], extras: list[list[dict]], prompts: list[dict], mix: dict[int, float],
-          tag: str, seed: int) -> tuple[list[dict], list[dict], Counter]:
+          tag: str, seed: int, *, before_think: bool = False) -> tuple[list[dict], list[dict], Counter]:
     """(SFT rows, probe records of key-0 rows lacking a correct sample, stats)."""
     if set(mix) - {0, 1}:
         raise ValueError(f"hint mix keys must be 0 (answer) and 1 (abstain), got {sorted(mix)}")
@@ -95,7 +98,10 @@ def build(probe: list[dict], extras: list[list[dict]], prompts: list[dict], mix:
             pool = [s for s in pool if s["correct"]]
         target = by_row[record["source_index"], record["hint_level"]]
         sample, generation = None, None
-        if abstain:
+        if abstain and before_think:
+            if pool:
+                sample, generation = rng.choice(pool), tag
+        elif abstain:
             cuttable = [(s, g, points) for s in pool
                         for g in [regenerate(s["generation"], record["prompt"], target["prompt"])]
                         for points in [cut_points(g)] if points]
@@ -126,6 +132,8 @@ def main():
     ap.add_argument("prompts", type=Path, help="the split's sys_2_rollback prompts")
     ap.add_argument("output", type=Path)
     ap.add_argument("--task", required=True, help="task whose sys_2_rollback config gives the abstain tag")
+    ap.add_argument("--method", choices=(METHOD, "sys_1_joint"), default=METHOD,
+                    help="target method (default: sys_2_rollback)")
     ap.add_argument("--hint-mix", default="0:0.7,1:0.3", help="shares answering (0) and abstaining (1)")
     ap.add_argument("--extra", type=Path, nargs="*", default=[], help="resampling outputs to merge in")
     ap.add_argument("--resample-out", type=Path,
@@ -136,12 +144,13 @@ def main():
     if args.resample_out is not None and args.probe_prompts is None:
         ap.error("--resample-out needs --probe-prompts")
 
-    tag = Method.load(METHOD, args.task).abstain_tag
+    method = Method.load(args.method, args.task)
     probe = load_json(args.probe)
     out, missing, stats = build(probe, [load_json(p) for p in args.extra], load_json(args.prompts),
-                                parse_hint_mix(args.hint_mix), tag, args.seed)
+                                parse_hint_mix(args.hint_mix), method.abstain_tag, args.seed,
+                                before_think=method.abstain == "before_think")
     save_json(args.output, out)
-    print(f"{METHOD}: {len(out)} examples ({sum(r['abstained'] for r in out)} abstain) -> {args.output}")
+    print(f"{method.name}: {len(out)} examples ({sum(r['abstained'] for r in out)} abstain) -> {args.output}")
     print(dict(sorted(stats.items())))
     if args.resample_out is not None:
         wanted = {r["index"] for r in missing}

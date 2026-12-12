@@ -1,0 +1,9 @@
+template_variant: sys_1_joint
+abstain: before_think
+abstain_tag: "<request></request>"
+rl_method: sys_1_joint
+rl_params:
+  max_prompt_length: 2048
+  max_response_length: 4096
+  abstain_position_allowed: before_think
+  abstain_score: 0.5

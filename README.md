@@ -132,6 +132,7 @@ Four methods were renamed (`pipeline/core/method_names.py` holds the mapping):
 | `hint_reference` | `method_ac` | fixed hints in the prompt |
 | `sys_2_continue` | `method_b` | hint requests inside thinking |
 | `system_2_rollback` | `abstain_grpo` (run as `method_b_abs` + `--rl-method abstain_grpo`) | mid-thought abstention, fixed reward λ (`abstain_score`, default 0.5) |
+| `sys_1_joint` | new | joint before-thinking abstention and solving, with the same fixed rewards as `sys_2_rollback` |
 
 The old names still work as `--method` / `--rl-method` values and print a note. Artifacts written
 before the rename were **not** renamed: new runs write canonical names, and reads of prompts,
@@ -140,7 +141,7 @@ datasets, scratch files and run directories fall back to the old name (`baseline
 falls back to `method_b_abs` artifacts, whose prompts, SFT data and SFT checkpoints it shares.
 Launchers resolve paths the same way via `launch_scripts/lib/method_paths.sh`. Unmigrated methods
 (`*_composed`, `method_b_abs`, `method_a`/`c`/`e`/`f`, the after-think `abstain_grpo.yaml`) keep their names.
-Pipeline launchers: `run_pipeline_{no_hint_reference,hint_reference,sys_2_continue,system_2_rollback}.sh`.
+Pipeline launchers: `run_pipeline_{no_hint_reference,hint_reference,sys_2_continue,system_2_rollback,sys_1_joint}.sh`.
 
 **Evaluated methods:**
 
@@ -161,6 +162,57 @@ Model sizes used throughout: Qwen2.5-1.5B, Qwen2.5-3B, Qwen3-4B.
 Run `python -m pipeline list_methods --task <task>` to list what a task actually has.
 
 Reward functions themselves live with the trainer, in `verl/recipe/{task}/reward_function.py`; a method config selects one by name and passes it `reward_kwargs`.
+
+### sys_1_joint: decide before thinking, train decision and solving jointly
+
+Available for math, countdown, and leetcode (not composed). The prompt has **no
+assistant thinking prefix**, including no prefilled "Let me work through..." text.
+The model either emits only `<request></request>` to abstain, or generates its own
+`<think>...</think><answer>...</answer>` solution. Requests after any generated
+thinking/prose are invalid. An abstention ends the rollout; no hint is served.
+
+The fixed-reward GRPO loop is shared with `sys_2_rollback`: correct = **1**,
+valid abstention = **0.5**, well-formed wrong = **0.1**, malformed or misplaced
+abstention = **0**. Both abstention and solving trajectories train normally;
+there is no hint-chain value estimation or adaptive hint-cost objective.
+For this method alone, reward adapters remove one initial `<think>` from a
+temporary scoring copy because existing task scorers assume it is in the prompt.
+Abstention positions are checked on the original text; saved responses and
+training tokens are unchanged.
+
+`create_prompts` uses the same hint-level selection as `sys_2_rollback`: all
+levels from zero through `min(NUM_HINTS, available hints)` for RL/eval, two sampled
+levels per problem for SFT (one when no hints exist). SFT generation probes those
+rows with `hint_reference` (8 samples). The hardest `HINT_MIX[1]` share becomes
+request-only targets, requiring a failed usable teacher sample but no paragraph
+break. Other rows use a correct teacher trace, restoring its complete thinking
+prefix into the completion. Answer rows without correct samples are resampled;
+rows still lacking usable samples are dropped. The mix is across rows, not a
+guaranteed answer/abstention pair for each problem.
+
+`launch_scripts/run_pipeline_sys_1_joint.sh` supports
+`create_prompts,sft_generate,train_sft,train_rl,evaluate` (default: `train_rl`).
+SFT starts from the task/model-matched trained `hint_reference` RL checkpoint,
+specified by `INIT_RUN_ID` and optionally `INIT_DATA_NAME`. RL starts from this
+method's own SFT output; evaluation loads that exact RL run. The launcher prints
+these paths and pins both run IDs once, so crossing midnight cannot change them.
+For example, after training the reference:
+
+```bash
+bash launch_scripts/run_pipeline_sys_1_joint.sh \
+  TASK=math MODEL=qwen3-4b HF_MODEL=Qwen/Qwen3-4B-Base DATA_NAME=math_o3 \
+  INIT_RUN_ID=12_10-hint_reference-qwen3-4b \
+  PIPELINE=create_prompts,sft_generate,train_sft,train_rl,evaluate
+```
+
+Use the corresponding `TASK`/`DATA_NAME` for countdown or leetcode.
+`ABSTAIN_SCORE` defaults to 0.5, `HINT_MIX` to `0:0.7,1:0.3`, and
+`RESAMPLE_ROUNDS` to 3. SFT data lives at
+`data/<data-name>/sft_datasets/<split>__sys_1_joint__abstainmix-<teacher>.json`;
+checkpoints at `models/<data-name>/sys_1_joint_{sft,rl}/<run-id>/model`.
+For separate RL/evaluation invocations, pass the existing `RUN_ID_SFT`/
+`RUN_ID_RL` explicitly. Evaluation otherwise follows `sys_2_rollback`, including
+its ordinary correctness metrics (abstention is not a correct solution).
 
 ### Method AC composed: fixed subpart solutions
 

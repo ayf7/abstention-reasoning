@@ -1,0 +1,11 @@
+Solve this math problem.
+
+{problem}
+
+Before starting to think, decide whether you can solve the problem with the partial solution provided (if any). If not, output ONLY <request></request>, with no <think> tag, reasoning, answer, or other text. This abstains and ends your response; no additional hint will be supplied.
+
+Otherwise, start your response with <think>, think through the problem step by step, close with </think>, and IMMEDIATELY provide your final answer in <answer> </answer> tags with no text in between. Once you start thinking, you must answer and cannot request a hint.
+
+To help you solve this problem, an expert may have provided a partial solution. If provided, assume that this partial solution is correct and build on it to solve the problem.
+
+Partial Solution: {hint_sequence}

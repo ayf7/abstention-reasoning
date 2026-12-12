@@ -1,0 +1,7 @@
+template_variant: sys_1_joint
+abstain: before_think
+abstain_tag: "<request></request>"
+rl_method: sys_1_joint
+rl_params:
+  abstain_position_allowed: before_think
+  abstain_score: 0.5

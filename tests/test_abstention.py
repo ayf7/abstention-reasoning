@@ -508,6 +508,16 @@ class SelfAbstentionLaunchTests(unittest.TestCase):
         self.assertIn("+actor_rollout_ref.rollout.composed_k=2", cmd)
         self.assertIn(f"custom_reward_function.path={COMPOSED_REWARD}", cmd)
 
+    def test_sys_1_joint_stops_before_think_and_does_not_group_hint_levels(self):
+        cmd, _ = self.launch("sys_1_joint")
+        for setting in ("+method.name=sys_1_joint", "+method.params.abstain_position_allowed=before_think",
+                        "+actor_rollout_ref.rollout.abstain=before_think",
+                        "+actor_rollout_ref.rollout.abstain_tag='<request></request>'",
+                        "+custom_reward_function.reward_kwargs.abstain_tag='<request></request>'",
+                        '+data.runtime_assistant_prefix=""'):
+            self.assertIn(setting, cmd)
+        self.assertFalse(any("group_size" in a for a in cmd))
+
 
 class LeetCodeLaunchTests(unittest.TestCase):
     """LeetCode scores in batches inside its verifier runtime, on both trainer paths."""
@@ -557,6 +567,16 @@ class LeetCodeLaunchTests(unittest.TestCase):
         self.assertIn(f"custom_reward_function.path={REPO}/verl/recipe/leetcode/reward_function.py", cmd)
         self.assertEqual(env["VERIFIER_SOCKET"], "/test/verifier.sock")
 
+    def test_sys_1_joint_uses_batch_abstention_with_no_thinking_prefix(self):
+        cmd, env = self.launch("sys_1_joint")
+        for setting in ("+method.name=sys_1_joint", "reward_model.reward_manager=batch",
+                        "+method.params.abstain_position_allowed=before_think",
+                        '+data.runtime_assistant_prefix=""',
+                        "+custom_reward_function.reward_kwargs.abstain_tag='<request></request>'"):
+            self.assertIn(setting, cmd)
+        self.assertEqual(env["VERIFIER_SOCKET"], "/test/verifier.sock")
+        self.assertFalse(any("group_size" in a for a in cmd))
+
 
 class AbstainSftMaskTests(unittest.TestCase):
     class CharTokenizer:
@@ -600,6 +620,10 @@ class HintLoopAbstainTagTests(unittest.TestCase):
     def test_without_it_a_request_is_still_served(self):
         _, st = self.ingest("think\n\n<request></request>")
         self.assertEqual(st.num_hints, 1)
+
+    def test_before_think_request_stops_without_serving_a_hint(self):
+        more, st = self.ingest("<request></request>", abstain_tag="<request></request>", opens_think=True)
+        self.assertEqual((more, st.completed, st.num_hints, st.malformed), (False, True, 0, False))
 
 
 class GeneratorAbstainTests(unittest.TestCase):
@@ -657,6 +681,169 @@ class Sys2RollbackSftTests(unittest.TestCase):
         self.assertEqual((len(out), missing), (4, []))
         with self.assertRaises(ValueError):
             build(probe, [], prompts, {0: 0.5, 2: 0.5}, "<request></request>", 0)
+
+
+class Sys1JointTests(unittest.TestCase):
+    def test_prompts_match_rollback_levels_without_a_thinking_prefix_on_all_tasks(self):
+        primitives = {
+            "math": {"index": 0, "problem": "What is 3 + 1?", "answer": "4", "level": "Level 1",
+                     "variant": "arithmetic", "prefix_hints": {f"hint_{i}": "Add the numbers." for i in range(1, 4)}},
+            "countdown": countdown_problems(1)[0],
+            "leetcode": {"index": 0, "task_id": "increment", "variant": "Easy", "problem": "Return n + 1.",
+                         "starter_code": "class Solution:\n    def solve(self, n: int) -> int:", "setup": "",
+                         "entry": "Solution().solve", "gold": "class Solution:\n    def solve(self, n): return n + 1",
+                         "tests": ["1"], "expected": ["2"], "complexity": {"time": "O(1)", "variables": []},
+                         "hint_steps": [{"insight": "Add one.", "code": ""}] * 3},
+        }
+        with tempfile.TemporaryDirectory() as d, patch("pipeline.core.method.DATA_ROOT", Path(d)):
+            for task, primitive in primitives.items():
+                for split in ("sft_train", "sft_val", "rl_train", "rl_val", "eval"):
+                    with self.subTest(task=task, split=split):
+                        save_json(Path(d) / task / "problems" / f"{split}.json", [primitive])
+                        outputs = {}
+                        for name in ("sys_1_joint", "sys_2_rollback", "hint_reference"):
+                            path = create_prompts(task, method_name=name, split_name=split,
+                                                  num_hints=5, force_json=True)
+                            outputs[name] = load_json(path)
+                        rows = outputs["sys_1_joint"]
+                        self.assertEqual(len(rows), 2 if split.startswith("sft_") else 4)
+                        identities = lambda rs: [(r["source_index"], r["hint_level"]) for r in rs]
+                        self.assertEqual(identities(rows), identities(outputs["sys_2_rollback"]))
+                        self.assertEqual(identities(rows), identities(outputs["hint_reference"]))
+                        self.assertTrue(all(r["prompt"][-1]["role"] == "user" for r in rows))
+                        self.assertTrue(all("<request></request>" in r["prompt"][-1]["content"] for r in rows))
+                # Exercise the actual runtime-templated RL parquet path too.
+                rows = load_parquet_records(create_prompts(
+                    task, method_name="sys_1_joint", split_name="rl_train", num_hints=5))
+                self.assertEqual([r["hint_level"] for r in rows], [0, 1, 2, 3])
+                method = Method.load("sys_1_joint", task)
+                self.assertIn("Before starting to think", method.load_template(task, "rl"))
+                for split in ("sft", "rl", "eval"):
+                    self.assertTrue(method.load_template(task, split))
+
+    def test_zero_hint_problems_are_retained_instead_of_skipped(self):
+        with tempfile.TemporaryDirectory() as d, patch("pipeline.core.method.DATA_ROOT", Path(d)):
+            for split in ("sft_train", "rl_train", "eval"):
+                save_json(Path(d) / "countdown" / "problems" / f"{split}.json", countdown_problems(1, hints=0))
+                rows = load_json(create_prompts("countdown", method_name="sys_1_joint", split_name=split,
+                                                num_hints=5, force_json=True))
+                self.assertEqual([(r["source_index"], r["hint_level"]) for r in rows], [(0, 0)])
+
+    def test_before_think_rewards_require_a_request_only_response_across_tasks(self):
+        shared = load_module("verl/recipe/shared/abstain_reward.py", "sys1_reward")
+        leetcode = load_module("verl/recipe/leetcode/reward_function.py", "sys1_leetcode_reward")
+        cases = [
+            ("<request></request>", 0.5),
+            (" \n<request></request>\n", 0.5),
+            ("<think><request></request>", 0.0),
+            ("reasoning\n<request></request>", 0.0),
+            ("<think>done</think><request></request>", 0.0),
+            ("<request></request>extra", 0.0),
+            ("<request></request><request></request>", 0.0),
+            ("<request></request><think>x</think><answer>4</answer>", 0.0),
+            ("<request>", 0.0),
+            ("<abstain>", 0.0),
+            ("<think>unfinished", 0.0),
+            ("reasoning</think><answer>4</answer>", 0.0),
+            ("<think><think>reasoning</think><answer>4</answer>", 0.0),
+        ]
+        kwargs = {"abstain_position_allowed": "before_think", "abstain_tag": "<request></request>"}
+        for task, gt in (("math", {"answer": "4"}), ("countdown", {"numbers": [3, 1], "target": 4}),
+                         ("leetcode", {"correct": 1})):
+            for text, expected in cases:
+                with self.subTest(task=task, text=text):
+                    if task == "leetcode":
+                        result = leetcode.compute_score_abstain([task], [text], [gt], **kwargs)[0]
+                    else:
+                        result = shared.compute_score_abstain(
+                            task, text, gt, {}, abstain_base_path=str(REPO / f"verl/recipe/{task}/reward_function.py"),
+                            **kwargs)
+                    self.assertEqual((result["score"], result["abstained"]), (expected, float(expected == 0.5)))
+        # Valid answers open their own thinking; base scorers still see their old grammar.
+        for task, gt, answers in (
+            ("math", {"answer": "4"}, ("4", "2")),
+            ("countdown", {"numbers": [3, 1], "target": 4}, ("3 + 1", "3 - 1")),
+        ):
+            for answer, expected in zip(answers, (1.0, 0.1)):
+                text = f"<think>calculate</think><answer>{answer}</answer>"
+                result = shared.compute_score_abstain(
+                    task, text, gt, {}, abstain_base_path=str(REPO / f"verl/recipe/{task}/reward_function.py"),
+                    **kwargs)
+                self.assertEqual((result["score"], result["correct"]), (expected, expected == 1.0))
+                self.assertEqual(shared.base_response(text, "mid_think", "<request></request>"), text)
+                self.assertEqual(shared.base_response(text, "before_think", "<abstain>"), text)
+        text = "<think>plan</think><answer>class Solution:\n    def solve(self, n): return n + 1</answer>"
+        for verdict, error, expected in (("PASS", None, 1.0), ("WRONG_ANSWER", None, 0.1),
+                                          ("RUNTIME_ERROR", "SyntaxError", 0.0), ("INFRA_ERROR", None, 0.0)):
+            with patch.object(leetcode, "verify_batch", return_value=[{"verdict": verdict, "error": error}]) as verify:
+                result = leetcode.compute_score_abstain(["leetcode"], [text], [{"tests": []}], **kwargs)[0]
+                self.assertEqual(result["score"], expected)
+                self.assertTrue(verify.call_args.args[1][0].startswith("class Solution:"))
+
+    def test_sft_requires_failed_samples_but_not_paragraphs_and_restores_answer_prefix(self):
+        builder = load_module("scripts/build_sys_2_rollback_sft.py", "sys1_sft")
+        prefix = {"role": "assistant", "content": "<think>\n"}
+        old_prompt = [{"role": "user", "content": "reference"}, prefix]
+        new_prompt = [{"role": "user", "content": "joint"}]
+        right = {"generation": "done</think><answer>4</answer>", "correct": True, "token_count": 5}
+        wrong = {"generation": "wrong</think><answer>0</answer>", "correct": False, "token_count": 5}
+        malformed = {**wrong, "metadata": {"verdict": "MALFORMED"}}
+        pools = [[right], [wrong], [malformed], [right]]
+        probe = [{"index": i, "source_index": i // 2, "hint_level": i % 2, "prompt": old_prompt,
+                  "num_samples": 1, "pass_rate": float(pool[0]["correct"]), "samples": pool}
+                 for i, pool in enumerate(pools)]
+        prompts = [{"index": i + 10, "source_index": i // 2, "hint_level": i % 2, "prompt": new_prompt}
+                   for i in range(4)]
+        # Even when every row is scheduled to abstain, a failed non-MALFORMED sample is required.
+        out, missing, stats = builder.build(probe, [], prompts, {1: 1.0}, "<request></request>", 0,
+                                             before_think=True)
+        self.assertEqual([(r["index"], r["generation"], r["abstained"]) for r in out],
+                         [(11, "<request></request>", True)])
+        self.assertEqual(missing, [])
+        self.assertEqual(sum(v for k, v in stats.items() if k.endswith("_dropped")), 3)
+        out, missing, _ = builder.build(probe, [], prompts, {0: 1.0}, "<request></request>", 0,
+                                        before_think=True)
+        self.assertEqual([r["generation"] for r in out], ["<think>\n" + right["generation"]] * 2)
+        self.assertTrue(all(r["prompt"] == new_prompt and not r["abstained"] for r in out))
+        self.assertEqual([r["index"] for r in missing], [1, 2])
+        extra = [{"index": i, "samples": [right]} for i in (1, 2)]
+        out, missing, _ = builder.build(probe, [extra], prompts, {0: 1.0}, "<request></request>", 0,
+                                        before_think=True)
+        self.assertEqual((len(out), missing), (4, []))
+        # CLI dispatch must select the new construction rather than the rollback default.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            save_json(root / "probe.json", probe)
+            save_json(root / "prompts.json", prompts)
+            with patch("sys.argv", ["builder", str(root / "probe.json"), str(root / "prompts.json"),
+                                    str(root / "out.json"), "--task", "countdown", "--method", "sys_1_joint",
+                                    "--hint-mix", "1:1.0"]):
+                builder.main()
+            self.assertEqual(load_json(root / "out.json")[0]["generation"], "<request></request>")
+
+    def test_registry_reuses_fixed_reward_grpo_and_the_same_defaults(self):
+        from omegaconf import OmegaConf
+        from recipe.methods.utils import registry
+
+        self.assertEqual(rl_method_params("sys_1_joint"), rl_method_params("sys_2_rollback"))
+        for task in ("math", "countdown", "leetcode"):
+            method = Method.load("sys_1_joint", task)
+            config = OmegaConf.create({"method": {"name": method.rl_method, "params": method.rl_params}})
+            _, params = registry.apply(config)
+            self.assertEqual(config.custom_reward_function.reward_kwargs.abstain_position_allowed, "before_think")
+            self.assertEqual((params["abstain_score"], params["format_score"]), (0.5, 0.1))
+            self.assertNotIn("group_size", params)
+            with patch("recipe.methods.sys_1_joint.sys_2_rollback") as fixed_grpo:
+                trainer = object()
+                registry.REGISTRY["sys_1_joint"][0](trainer, **params)
+                fixed_grpo.assert_called_once_with(trainer, **params)
+
+    def test_request_only_sft_mask_trains_every_token(self):
+        from pipeline.core.utils import tokenize_with_abstain_mask
+
+        text = "<request></request>"
+        tokens, mask = tokenize_with_abstain_mask(text, AbstainSftMaskTests.CharTokenizer(), text)
+        self.assertEqual((len(tokens), mask), (len(text), [1] * len(text)))
 
 
 if __name__ == "__main__":

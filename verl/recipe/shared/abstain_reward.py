@@ -57,6 +57,13 @@ def abstain_position(response: str, tag: str = ABSTAIN_TAG) -> str | None:
     return "after_think" if "</think>" in head else "mid_think"
 
 
+def base_response(response: str, position: str, tag: str) -> str:
+    """The sys_1_joint response opens its own thinking; base scorers assume it is already open."""
+    if position == "before_think" and tag == "<request></request>":
+        return response.lstrip().removeprefix("<think>")
+    return response
+
+
 def apply_abstain(result: dict, response: str, abstain_position_allowed: str, abstain_score: float,
                   abstain_tag: str = ABSTAIN_TAG) -> dict:
     """Overwrite a base result for a response that abstains (allowed: abstain_score; misplaced: 0)."""
@@ -65,7 +72,11 @@ def apply_abstain(result: dict, response: str, abstain_position_allowed: str, ab
                          f"not {abstain_position_allowed!r}")
     where = abstain_position(response, abstain_tag)
     allowed = where in ALLOWED[abstain_position_allowed]
+    before_request = abstain_position_allowed == "before_think" and abstain_tag == "<request></request>"
+    if before_request:
+        allowed = allowed and response.strip() == abstain_tag
     misplaced = where is not None and not allowed
+    missing_think = before_request and where is None and not response.lstrip().startswith("<think>")
     result["abstained"] = float(allowed)
     result["misplaced_abstain"] = float(misplaced)
     if allowed:
@@ -73,9 +84,11 @@ def apply_abstain(result: dict, response: str, abstain_position_allowed: str, ab
         result["correct"] = False
         if "score_wo_hint_penalty" in result:
             result["score_wo_hint_penalty"] = abstain_score
-    elif misplaced:
+    elif misplaced or missing_think:
         result["score"] = 0.0
         result["correct"] = False
+        if missing_think and "malformed" in result:
+            result["malformed"] = True
         if "score_wo_hint_penalty" in result:
             result["score_wo_hint_penalty"] = 0.0
     return result
@@ -118,7 +131,8 @@ def compute_score_abstain(
     """The base score, plus abstain_score where the response abstains as the method allows."""
     if abstain_base_path is None:
         raise ValueError("compute_score_abstain needs abstain_base_path")
-    result = _call_base(abstain_base_path, abstain_base_name, data_source, solution_str, ground_truth,
+    text = base_response(solution_str, abstain_position_allowed, abstain_tag)
+    result = _call_base(abstain_base_path, abstain_base_name, data_source, text, ground_truth,
                         extra_info, kwargs)
     return apply_abstain(result, solution_str, abstain_position_allowed, abstain_score, abstain_tag)
 

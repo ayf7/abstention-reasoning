@@ -373,7 +373,8 @@ def _create_prompts_single(
     # together in a batch (data.group_size), so every problem needs every level.
     # sys_2_rollback scores each (problem, level) prompt on its own, so it takes
     # hint_reference's levels instead.
-    whole_chains = method is not None and method.abstain is not None and method.name != SYS_2_ROLLBACK
+    whole_chains = (method is not None and method.abstain is not None
+                    and method.name not in {SYS_2_ROLLBACK, "sys_1_joint"})
     if uses_fixed_hint_levels and num_hints is None:
         raise ValueError(f"{method.name} requires --num-hints")
     if uses_fixed_hint_levels and num_hints is not None and num_hints < 0:

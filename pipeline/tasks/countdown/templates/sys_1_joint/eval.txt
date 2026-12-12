@@ -1,0 +1,9 @@
+Using the numbers {numbers}, create an equation that equals {target}. You can use basic arithmetic operations (+, -, *, /) and each number can only be used once.
+
+Before starting to think, decide whether you can solve the problem with the partial solution provided (if any). If not, output ONLY <request></request>, with no <think> tag, reasoning, answer, or other text. This abstains and ends your response; no additional hint will be supplied.
+
+Otherwise, start your response with <think>, show your work, close with </think>, and return the final answer in <answer> </answer> tags, for example <answer> (1 + 2) / 3 </answer>. Once you start thinking, you must answer and cannot request a hint.
+
+To help you solve this problem, an expert may have provided a partial solution. If provided, assume that this partial solution is correct and build on it to solve the problem.
+
+Partial Solution: {hint_sequence}
