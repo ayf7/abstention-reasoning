@@ -25,11 +25,13 @@
 #   ALPHA=X                  hint_penalty_alpha of the quadratic hint penalty (default: 1.5)
 #   BASE=X                   hint_penalty_base, a fixed cost once any hint is used (default: 0.05)
 #   HINT_MIX=SPEC            sft_generate hint mix (default: math_o2 0:0.4,1:0.3,2:0.3;
-#                            otherwise 0:0.4,1:0.2,2:0.1,3:0.1,4:0.1,5:0.1)
+#                            otherwise 0:0.3,1:0.2,2:0.2,3:0.2,4:0.15,5:0.15)
 #   MAX_HINTS=N              sft_generate max hints, must match HINT_MIX's keys
 #                            (default: the largest HINT_MIX key)
 #   SFT_DATA_SUFFIX=NAME     SFT data file suffix; the GEN_MODEL short name is appended,
 #                            e.g. hintmix-qwen3-14b (default: hintmix)
+#   THINK_BUDGET=N           train_rl think_budget and evaluate --max-new-tokens
+#                            (default: unset, the method's 2048)
 #   RUN_ID_SFT=ID            SFT run folder and wandb name that train_sft writes and train_rl
 #                            starts from (default: MM_DD-sys_2_continue-<MODEL>, today's date).
 #   RUN_ID_RL=ID             RL run folder and wandb name that train_rl writes and evaluate
@@ -41,7 +43,7 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 
-usage() { sed -n '2,39p' "$0" >&2; exit 1; }
+usage() { sed -n '2,41p' "$0" >&2; exit 1; }
 
 TASK=""
 MODEL=""
@@ -57,6 +59,7 @@ BASE=0.05
 HINT_MIX=""
 MAX_HINTS=""
 SFT_DATA_SUFFIX="hintmix"
+THINK_BUDGET=""
 RUN_ID_SFT=""
 RUN_ID_RL=""
 for arg in "$@"; do
@@ -81,6 +84,7 @@ for arg in "$@"; do
     HINT_MIX) HINT_MIX="${value}" ;;
     MAX_HINTS) MAX_HINTS="${value}" ;;
     SFT_DATA_SUFFIX) SFT_DATA_SUFFIX="${value}" ;;
+    THINK_BUDGET) THINK_BUDGET="${value}" ;;
     RUN_ID_SFT) RUN_ID_SFT="${value}" ;;
     RUN_ID_RL) RUN_ID_RL="${value}" ;;
     *) echo "Unknown option: ${arg}" >&2; usage ;;
@@ -130,7 +134,7 @@ if [[ -z "${HINT_MIX}" ]]; then
   if [[ "${DATA_NAME}" == "math_o2" ]]; then
     HINT_MIX="0:0.4,1:0.3,2:0.3"
   else
-    HINT_MIX="0:0.4,1:0.2,2:0.1,3:0.1,4:0.1,5:0.1"
+    HINT_MIX="0:0.3,1:0.2,2:0.2,3:0.2,4:0.15,5:0.15"
   fi
 fi
 if [[ -z "${MAX_HINTS}" ]]; then
@@ -141,6 +145,14 @@ fi
 TODAY="$(date +%m_%d)"
 RUN_ID_SFT="${RUN_ID_SFT:-${TODAY}-${METHOD}-${MODEL}}"
 RUN_ID_RL="${RUN_ID_RL:-${TODAY}-${METHOD}-${MODEL}_quad-a${ALPHA}_b${BASE}}"
+
+# Unset THINK_BUDGET adds nothing, so train_rl and evaluate keep the method's 2048.
+RL_THINK_ARGS=()
+EVAL_THINK_ARGS=()
+if [[ -n "${THINK_BUDGET}" ]]; then
+  RL_THINK_ARGS=(--override "+method.params.think_budget=${THINK_BUDGET}")
+  EVAL_THINK_ARGS=(--max-new-tokens "${THINK_BUDGET}")
+fi
 
 # The SFT data (probe buckets and hinted traces) comes from GEN_MODEL, so its name carries
 # GEN_MODEL's short name: sft_{train,val}__sys_2_continue__<SFT_DATA_SUFFIX>-<gen>.json.
@@ -226,7 +238,8 @@ if wants train_rl; then
     --override algorithm.norm_adv_by_std_in_grpo=False \
     --override actor_rollout_ref.rollout.val_kwargs.do_sample=True \
                actor_rollout_ref.rollout.val_kwargs.temperature=1 \
-               actor_rollout_ref.rollout.val_kwargs.n=1
+               actor_rollout_ref.rollout.val_kwargs.n=1 \
+    "${RL_THINK_ARGS[@]}"
                # add actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-mean above to change loss aggregation
 fi
 
@@ -239,5 +252,6 @@ if wants evaluate; then
     --model rl \
     --data-parallel-size "${GPUS}" \
     --async \
-    --num-samples 10
+    --num-samples 10 \
+    "${EVAL_THINK_ARGS[@]}"
 fi
