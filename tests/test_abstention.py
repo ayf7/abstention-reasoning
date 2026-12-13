@@ -682,6 +682,27 @@ class Sys2RollbackSftTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build(probe, [], prompts, {0: 0.5, 2: 0.5}, "<request></request>", 0)
 
+    def test_easiest_abstains_are_trimmed_when_dropped_answers_inflate_the_share(self):
+        build = load_module("scripts/build_sys_2_rollback_sft.py", "build_s2r_trim").build
+        prefix = {"role": "assistant", "content": "<think>\n"}
+        prompt = [{"role": "user", "content": "q"}, prefix]
+        right = {"generation": "a\n\nb</think><answer>1</answer>", "correct": True, "token_count": 5}
+        wrong = {"generation": "a\n\nb</think><answer>2</answer>", "correct": False, "token_count": 5}
+        # Row i has pass rate 1 - i/10: rows 7-9 abstain; answer rows 3-6 have no correct sample.
+        probe = [{"index": i, "source_index": i, "hint_level": 0, "prompt": prompt, "num_samples": 1,
+                  "pass_rate": 1 - i / 10, "samples": [right if i < 3 else wrong]} for i in range(10)]
+        prompts = [{"index": i, "source_index": i, "hint_level": 0, "prompt": prompt} for i in range(10)]
+        out, missing, stats = build(probe, [], prompts, {0: 0.7, 1: 0.3}, "<request></request>", 0)
+        # 3 answers and 3 abstains (50%) -> keep round(0.3 * 3 / 0.7) = 1 abstain, the hardest.
+        self.assertEqual([(r["index"], r["abstained"]) for r in out],
+                         [(0, False), (1, False), (2, False), (9, True)])
+        self.assertEqual((stats["L0_abstain"], stats["L0_abstain_trimmed"]), (1, 2))
+        self.assertEqual([r["index"] for r in missing], [3, 4, 5, 6])
+        # Once resampling fills the answer rows, nothing is trimmed.
+        extra = [{"index": i, "samples": [right]} for i in range(3, 7)]
+        out, _, stats = build(probe, [extra], prompts, {0: 0.7, 1: 0.3}, "<request></request>", 0)
+        self.assertEqual((sum(r["abstained"] for r in out), stats["L0_abstain_trimmed"]), (3, 0))
+
 
 class Sys1JointTests(unittest.TestCase):
     def test_prompts_match_rollback_levels_without_a_thinking_prefix_on_all_tasks(self):
@@ -794,13 +815,13 @@ class Sys1JointTests(unittest.TestCase):
                  for i, pool in enumerate(pools)]
         prompts = [{"index": i + 10, "source_index": i // 2, "hint_level": i % 2, "prompt": new_prompt}
                    for i in range(4)]
-        # Even when every row is scheduled to abstain, a failed non-MALFORMED sample is required.
+        # Even when every row is scheduled to abstain, a failed sample is required; MALFORMED counts.
         out, missing, stats = builder.build(probe, [], prompts, {1: 1.0}, "<request></request>", 0,
                                              before_think=True)
         self.assertEqual([(r["index"], r["generation"], r["abstained"]) for r in out],
-                         [(11, "<request></request>", True)])
+                         [(11, "<request></request>", True), (12, "<request></request>", True)])
         self.assertEqual(missing, [])
-        self.assertEqual(sum(v for k, v in stats.items() if k.endswith("_dropped")), 3)
+        self.assertEqual(sum(v for k, v in stats.items() if k.endswith("_dropped")), 2)
         out, missing, _ = builder.build(probe, [], prompts, {0: 1.0}, "<request></request>", 0,
                                         before_think=True)
         self.assertEqual([r["generation"] for r in out], ["<think>\n" + right["generation"]] * 2)

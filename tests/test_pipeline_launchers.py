@@ -254,6 +254,32 @@ class RollbackPipelineLauncherTests(unittest.TestCase):
                 self.assertEqual(sft[sft.index("--dataset") + 1], built[0])
                 self.assertEqual(sft[sft.index("--eval-dataset") + 1], built[1])
                 self.assertIn("--strip-think-tokens", sft)
+                self.assertEqual(sft[sft.index("--max-length") + 1], "4096")
+                probes = [c[2] for c in commands if c[1] == "scripts.build_sys_2_rollback_sft"]
+                suffix = "__canonical.json" if task == "leetcode" else "__probe.json"
+                self.assertTrue(all(p.endswith(suffix) for p in probes), probes)
+                gens = [c for c in commands if c[2] == "generate"]
+                self.assertTrue(gens)
+                self.assertTrue(all(g[g.index("--max-new-tokens") + 1] == "2048" for g in gens))
+
+    def test_token_lengths_are_passed_explicitly_and_tag_sft_data(self):
+        init = "models/leetcode_o3/hint_reference_rl/reference/model"
+        commands = self.launch(
+            "sys_2_rollback", "INIT_RUN_ID=reference", "RESAMPLE_ROUNDS=0",
+            "MAX_NEW_TOKENS=4096", "SFT_MAX_LENGTH=6656",
+            "PIPELINE=sft_generate,train_sft,evaluate",
+            task="leetcode", data_name="leetcode_o3", existing=(init,), all_commands=True,
+        )
+        gens = [c for c in commands if c[2] in ("generate", "evaluate")]
+        self.assertEqual({g[g.index("--max-new-tokens") + 1] for g in gens}, {"4096"})
+        probes = [c[2] for c in commands if c[1] == "scripts.build_sys_2_rollback_sft"]
+        self.assertTrue(all(p.startswith("data/leetcode_o3/.scratch/sys_2_rollback_probe-t4096/") for p in probes))
+        sft = next(c for c in commands if c[2] == "train_sft")
+        self.assertEqual(sft[sft.index("--max-length") + 1], "6656")
+        self.assertEqual(
+            sft[sft.index("--dataset") + 1],
+            "data/leetcode_o3/sft_datasets/sft_train__sys_2_rollback__abstainmix-qwen3-14b-t4096.json",
+        )
 
     def test_checkpoint_handoffs_pin_default_ids_and_preserve_independent_overrides(self):
         dated = "12_04-sys_2_rollback-qwen3-4b"
@@ -354,6 +380,7 @@ class Sys1JointPipelineLauncherTests(unittest.TestCase):
                     self.assertEqual(builder[4],
                                      f"data/{data_name}/sft_datasets/{split}__sys_1_joint__abstainmix-qwen3-14b.json")
                     self.assertEqual(builder[builder.index("--hint-mix") + 1], "0:0.7,1:0.3")
+                    self.assertTrue(builder[2].endswith("__canonical.json" if task == "leetcode" else "__probe.json"))
                 sft = next(c for c in commands if c[2] == "train_sft")
                 rl = next(c for c in commands if c[2] == "train_rl")
                 ev = next(c for c in commands if c[2] == "evaluate")
@@ -366,6 +393,27 @@ class Sys1JointPipelineLauncherTests(unittest.TestCase):
                 self.assertEqual(rl[rl.index("--experiment-name") + 1], f"{dated}_r0.5")
                 self.assertEqual(ev[ev.index("--run-id") + 1], f"{dated}_r0.5")
                 self.assertEqual(ev[ev.index("--model") + 1], "rl")
+
+    def test_token_lengths_are_passed_explicitly_and_tag_sft_data(self):
+        init = "models/leetcode_o3/hint_reference_rl/reference/model"
+        commands = self.launch(
+            "sys_1_joint", "INIT_RUN_ID=reference", "RESAMPLE_ROUNDS=0",
+            "MAX_NEW_TOKENS=4096", "SFT_MAX_LENGTH=6656",
+            "PIPELINE=create_prompts,sft_generate,train_sft,evaluate",
+            task="leetcode", data_name="leetcode_o3", existing=(init,), all_commands=True,
+        )
+        gens = [c for c in commands if c[2] in ("generate", "evaluate")]
+        self.assertEqual({g[g.index("--max-new-tokens") + 1] for g in gens}, {"4096"})
+        builders = [c for c in commands if c[1] == "scripts.build_sys_2_rollback_sft"]
+        probe_dir = "data/leetcode_o3/.scratch/sys_1_joint_probe-t4096/"
+        self.assertTrue(all(b[2].startswith(probe_dir) and b[2].endswith("__canonical.json") for b in builders))
+        creates = [c for c in commands if c[2] == "create_prompts" and "--output" in c]
+        self.assertTrue(all(c[c.index("--output") + 1] == probe_dir.rstrip("/") for c in creates))
+        sft = next(c for c in commands if c[2] == "train_sft")
+        self.assertEqual(sft[sft.index("--max-length") + 1], "6656")
+        self.assertEqual(sft[sft.index("--dataset") + 1], builders[0][4])
+        self.assertEqual(builders[0][4],
+                         "data/leetcode_o3/sft_datasets/sft_train__sys_1_joint__abstainmix-qwen3-14b-t4096.json")
 
     def test_independent_run_overrides_and_reward_reach_rl_and_evaluation(self):
         commands = self.launch(

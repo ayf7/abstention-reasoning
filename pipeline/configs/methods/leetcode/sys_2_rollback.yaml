@@ -12,5 +12,6 @@ abstain_tag: "<request></request>"
 # RL settings live in verl/recipe/methods/sys_2_rollback.py.
 rl_method: sys_2_rollback
 rl_params:
+  max_response_length: 4096
   abstain_position_allowed: mid_think
   abstain_score: 0.5

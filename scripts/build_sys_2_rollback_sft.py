@@ -13,11 +13,15 @@ Every row is ranked by difficulty -- pass rate ascending, then mean sample lengt
 rest (key 0) answer. Both get the sys_2_rollback prompt; no hint is ever supplied.
 
 - key 0: a random correct sample.
-- key 1: a random failed sample that ran (leetcode verdict not MALFORMED), cut after a random
+- key 1: a random failed sample (any failure, including a truncated one), cut after a random
   paragraph break of its thinking and followed by the method's abstain tag
-  (<request></request>); marked abstained.
+  (<request></request>); marked abstained. LeetCode probes should be canonicalized first
+  (pipeline.tasks.leetcode.canonicalize), so a correct answer without <answer> tags is not
+  counted as a failure.
 
-Rows without a usable sample are dropped and counted. --extra adds samples from resampling
+Rows without a usable sample are dropped and counted. Dropped answer rows push the abstain
+share above the mix, so when it ends up more than 5 points over the key-1 share, the easiest
+abstain rows (highest pass rate, then shortest samples) are trimmed until it matches. --extra adds samples from resampling
 runs (merged into their rows by index); the ranking always comes from PROBE.json alone, so it
 does not move between rounds. --resample-out writes the probe prompts (--probe-prompts, the
 hint_reference prompts PROBE.json was generated from) of the key-0 rows that still lack a correct
@@ -30,6 +34,7 @@ A failed sample is still required, but no paragraph break is needed.
 import argparse
 import random
 import re
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -38,6 +43,7 @@ from pipeline.core.io import load_json, save_json
 from pipeline.core.method import Method
 
 METHOD = "sys_2_rollback"
+ABSTAIN_SHARE_TOLERANCE = 0.05
 _PARAGRAPH = re.compile(r"\n\n(?=\S)")
 
 
@@ -65,10 +71,6 @@ def regenerate(generation: str, old_prompt: list[dict], new_prompt: list[dict]) 
     return response[len(prefix):]
 
 
-def ran(sample: dict) -> bool:
-    return (sample.get("metadata") or {}).get("verdict") != "MALFORMED"
-
-
 def cut_points(generation: str) -> list[int]:
     """Ends of the paragraph breaks inside the thinking, where an abstain tag can start."""
     thinking = generation.partition("</think>")[0]
@@ -89,11 +91,12 @@ def build(probe: list[dict], extras: list[list[dict]], prompts: list[dict], mix:
 
     rng = random.Random(seed)
     out, missing, stats = [], [], Counter()
+    profile, probe_index = profile_of(probe), {}
     for record in sorted(probe, key=lambda r: r["index"]):
         abstain = schedule[record["index"]] == 1
         pool = samples[record["index"]]
         if abstain:
-            pool = [s for s in pool if not s["correct"] and ran(s)]
+            pool = [s for s in pool if not s["correct"]]
         else:
             pool = [s for s in pool if s["correct"]]
         target = by_row[record["source_index"], record["hint_level"]]
@@ -122,8 +125,26 @@ def build(probe: list[dict], extras: list[list[dict]], prompts: list[dict], mix:
         row.update(index=target["index"], prompt=target["prompt"], generation=generation,
                    correct=not abstain, abstained=abstain)
         out.append(row)
+        probe_index[id(row)] = record["index"]
         stats[key] += 1
-    return out, missing, stats
+    # Easiest first: highest pass rate, then shortest samples.
+    ease = lambda r: (-profile.pass_rates[probe_index[id(r)]], profile.effort.get(probe_index[id(r)], 0.0))
+    return trim_abstains(out, mix.get(1, 0.0), ease, stats), missing, stats
+
+
+def trim_abstains(rows: list[dict], share: float, ease, stats: Counter) -> list[dict]:
+    """Drop the easiest abstain rows when abstains exceed `share` by more than the tolerance."""
+    abstains = [r for r in rows if r["abstained"]]
+    answers = len(rows) - len(abstains)
+    if share >= 1 or not rows or len(abstains) / len(rows) <= share + ABSTAIN_SHARE_TOLERANCE:
+        return rows
+    keep = round(share * answers / (1 - share))
+    easiest = sorted(abstains, key=ease)
+    dropped = {id(r) for r in easiest[:len(abstains) - keep]}
+    for r in easiest[:len(abstains) - keep]:
+        stats[f"L{r['hint_level']}_abstain_trimmed"] += 1
+        stats[f"L{r['hint_level']}_abstain"] -= 1
+    return [r for r in rows if id(r) not in dropped]
 
 
 def main():
@@ -150,8 +171,15 @@ def main():
                                 parse_hint_mix(args.hint_mix), method.abstain_tag, args.seed,
                                 before_think=method.abstain == "before_think")
     save_json(args.output, out)
-    print(f"{method.name}: {len(out)} examples ({sum(r['abstained'] for r in out)} abstain) -> {args.output}")
+    abstained = sum(r["abstained"] for r in out)
+    print(f"{method.name}: {len(out)} examples ({abstained} abstain) -> {args.output}")
     print(dict(sorted(stats.items())))
+    wanted_share = parse_hint_mix(args.hint_mix).get(1, 0.0)
+    share = abstained / len(out) if out else 0.0
+    if share < wanted_share - ABSTAIN_SHARE_TOLERANCE:
+        print(f"WARNING: abstain share {share:.1%} is more than 5 points under the requested {wanted_share:.0%} "
+              f"({sum(v for k, v in stats.items() if 'abstain_dropped' in k)} abstain rows had no usable failed sample)",
+              file=sys.stderr)
     if args.resample_out is not None:
         wanted = {r["index"] for r in missing}
         save_json(args.resample_out, [p for p in load_json(args.probe_prompts) if p["index"] in wanted])

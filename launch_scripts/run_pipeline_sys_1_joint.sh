@@ -5,6 +5,7 @@
 # Abstention is ONLY <request></request>, before <think>; no hint is ever served.
 # SFT uses hint_reference probes: hardest HINT_MIX[1] rows become request-only
 # targets if a failed attempt exists, remaining rows use a correct attempt.
+# LeetCode probes are canonicalized first (pipeline.tasks.leetcode.canonicalize).
 # SFT starts from a trained hint_reference RL checkpoint.
 #
 # Usage: bash launch_scripts/run_pipeline_sys_1_joint.sh KEY=VALUE ...
@@ -19,11 +20,14 @@
 #   NUM_HINTS=N            hint levels above zero (default: 5)
 #   HINT_MIX=SPEC          answer/abstain shares (default: 0:0.7,1:0.3)
 #   RESAMPLE_ROUNDS=N      extra attempts for answer rows (default: 3)
+#   MAX_NEW_TOKENS=N       teacher generate and evaluate --max-new-tokens (default: 2048);
+#                          other values add -t<N> to the SFT data and probe folder names
+#   SFT_MAX_LENGTH=N       train_sft --max-length, prompt + response (default: 4096)
 #   RUN_ID_SFT=ID          SFT folder (default: MM_DD-sys_1_joint-<MODEL>)
 #   RUN_ID_RL=ID           RL/eval folder (default: MM_DD-sys_1_joint-<MODEL>_r<score>)
 # Run IDs are pinned independently at startup. For later train_rl/evaluate-only
 # invocations, explicitly supply the existing RUN_ID_SFT/RUN_ID_RL respectively.
-# Data: data/<DATA_NAME>/sft_datasets/<split>__sys_1_joint__abstainmix-<teacher>.json
+# Data: data/<DATA_NAME>/sft_datasets/<split>__sys_1_joint__abstainmix-<teacher>[-t<N>].json
 # Checkpoints: models/<DATA_NAME>/sys_1_joint_{sft,rl}/<run_id>/model
 
 set -euo pipefail
@@ -44,6 +48,8 @@ GEN_MODEL="Qwen/Qwen3-14B"
 NUM_HINTS=5
 HINT_MIX="0:0.7,1:0.3"
 RESAMPLE_ROUNDS=3
+MAX_NEW_TOKENS=2048
+SFT_MAX_LENGTH=4096
 RUN_ID_SFT=""
 RUN_ID_RL=""
 for arg in "$@"; do
@@ -67,6 +73,8 @@ for arg in "$@"; do
     NUM_HINTS) NUM_HINTS="${value}" ;;
     HINT_MIX) HINT_MIX="${value}" ;;
     RESAMPLE_ROUNDS) RESAMPLE_ROUNDS="${value}" ;;
+    MAX_NEW_TOKENS) MAX_NEW_TOKENS="${value}" ;;
+    SFT_MAX_LENGTH) SFT_MAX_LENGTH="${value}" ;;
     RUN_ID_SFT) RUN_ID_SFT="${value}" ;;
     RUN_ID_RL) RUN_ID_RL="${value}" ;;
     *) echo "Unknown option: ${arg}" >&2; usage ;;
@@ -100,9 +108,30 @@ wants() { [[ ",${PIPELINE}," == *",$1,"* ]]; }
 
 PROMPTS_DIR="data/${DATA_NAME}/problems_with_format"
 DS_DIR="data/${DATA_NAME}/sft_datasets"
-PROBE_DIR="data/${DATA_NAME}/.scratch/${METHOD}_probe"
+LEN_TAG=""
+if [[ "${MAX_NEW_TOKENS}" != 2048 ]]; then
+  LEN_TAG="-t${MAX_NEW_TOKENS}"
+fi
+PROBE_DIR="data/${DATA_NAME}/.scratch/${METHOD}_probe${LEN_TAG}"
 GEN_MODEL_SHORT="${GEN_MODEL##*/}"
-SFT_SUFFIX="abstainmix-${GEN_MODEL_SHORT,,}"
+SFT_SUFFIX="abstainmix-${GEN_MODEL_SHORT,,}${LEN_TAG}"
+
+# generate resumes from an existing output (single file or shards) and its .partial checkpoint.
+remove_json() {
+  local f
+  for f in "$@"; do
+    rm -rf "${f}" "${f%.json}".shard*.json "$(dirname "${f}")/.$(basename "${f}").partial"
+  done
+}
+# The generation the SFT builder reads: LeetCode answers are canonicalized and re-verified.
+scored() {
+  if [[ "${TASK}" == "leetcode" ]]; then
+    python -m pipeline.tasks.leetcode.canonicalize "$1" "${1%.json}__canonical.json" >&2
+    echo "${1%.json}__canonical.json"
+  else
+    echo "$1"
+  fi
+}
 STRIP_THINK=""
 if [[ "${MODEL,,}" == *qwen3* ]]; then
   STRIP_THINK="--strip-think-tokens"
@@ -143,14 +172,18 @@ if wants sft_generate; then
     PROBE_PROMPTS="${PROBE_DIR}/${SPLIT}__hint_reference.json"
     PROBE="${PROBE_DIR}/${SPLIT}__probe.json"
     OUT="${DS_DIR}/${SPLIT}__${METHOD}__${SFT_SUFFIX}.json"
+    # generate resumes from existing outputs, so remove them to regenerate from scratch
+    remove_json "${PROBE}" "${PROBE%.json}__canonical.json" "${OUT}"
+    for f in "${PROBE_DIR}/${SPLIT}__resample_"[0-9]*.json; do remove_json "${f}"; done
     python -m pipeline generate --task "${TASK}" --method hint_reference --async \
       --model "${GEN_MODEL}" --split "${SPLIT}" --prompts "${PROBE_PROMPTS}" \
-      --output "${PROBE}" --num-samples 8 --sample-strategy all \
+      --output "${PROBE}" --num-samples 8 --sample-strategy all --max-new-tokens "${MAX_NEW_TOKENS}" \
       --data-parallel-size "${GPUS}" --data-name "${DATA_NAME}"
+    SCORED_PROBE="$(scored "${PROBE}")"
     EXTRA=()
     for ((ROUND = 0; ; ROUND++)); do
       RESAMPLE_PROMPTS="${PROBE_DIR}/${SPLIT}__resample_prompts_${ROUND}.json"
-      python -m scripts.build_sys_2_rollback_sft "${PROBE}" "${PROMPTS_DIR}/${SPLIT}__${METHOD}.json" "${OUT}" \
+      python -m scripts.build_sys_2_rollback_sft "${SCORED_PROBE}" "${PROMPTS_DIR}/${SPLIT}__${METHOD}.json" "${OUT}" \
         --task "${TASK}" --method "${METHOD}" --hint-mix "${HINT_MIX}" ${EXTRA[@]+--extra "${EXTRA[@]}"} \
         --resample-out "${RESAMPLE_PROMPTS}" --probe-prompts "${PROBE_PROMPTS}"
       if (( ROUND >= RESAMPLE_ROUNDS )) || [[ "$(python -c 'import json, sys; print(len(json.load(open(sys.argv[1]))))' "${RESAMPLE_PROMPTS}")" == 0 ]]; then
@@ -160,8 +193,8 @@ if wants sft_generate; then
       python -m pipeline generate --task "${TASK}" --method hint_reference --async \
         --model "${GEN_MODEL}" --split "${SPLIT}" --prompts "${RESAMPLE_PROMPTS}" \
         --output "${RESAMPLE}" --num-samples 8 --sample-strategy all --seed $((ROUND + 1)) \
-        --data-parallel-size "${GPUS}" --data-name "${DATA_NAME}"
-      EXTRA+=("${RESAMPLE}")
+        --max-new-tokens "${MAX_NEW_TOKENS}" --data-parallel-size "${GPUS}" --data-name "${DATA_NAME}"
+      EXTRA+=("$(scored "${RESAMPLE}")")
     done
   done
 fi
@@ -172,7 +205,7 @@ if wants train_sft; then
     --base-model "${INIT_MODEL}" --data-name "${DATA_NAME}" \
     --dataset "$(method_artifact_path "${DS_DIR}" sft_train "${METHOD}" "${SFT_SUFFIX}" .json)" \
     --eval-dataset "$(method_artifact_path "${DS_DIR}" sft_val "${METHOD}" "${SFT_SUFFIX}" .json)" \
-    ${STRIP_THINK}
+    --max-length "${SFT_MAX_LENGTH}" ${STRIP_THINK}
 fi
 
 if wants train_rl; then
@@ -189,5 +222,5 @@ fi
 if wants evaluate; then
   python -m pipeline evaluate --task "${TASK}" --method "${METHOD}" --run-id "${RUN_ID_RL}" \
     --data-name "${DATA_NAME}" --model rl \
-    --data-parallel-size "${GPUS}" --async --num-samples 10
+    --data-parallel-size "${GPUS}" --async --num-samples 10 --max-new-tokens "${MAX_NEW_TOKENS}"
 fi

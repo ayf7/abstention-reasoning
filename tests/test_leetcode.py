@@ -361,3 +361,28 @@ class LeetCodeIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LeetCodeCanonicalizeTests(unittest.TestCase):
+    def test_sample_records_are_rewritten_rescored_and_pass_rate_recomputed(self):
+        from pipeline.tasks.leetcode.canonicalize import canonicalize_dataset
+
+        fenced = "<think>\nplan\n</think>\n```python\nclass Solution: pass\n```"
+        open_think = "<think>\nnever closed"
+        record = {"index": 0, "ground_truth": "gt", "pass_rate": 0.0, "num_correct_samples": 0,
+                  "correct": False, "samples": [
+                      {"generation": fenced, "correct": False, "metadata": {"verdict": "MALFORMED"}},
+                      {"generation": open_think, "correct": False, "metadata": {"verdict": "MALFORMED"}},
+                  ]}
+        with patch.object(LeetCodeTask, "check_correctness_batch",
+                          return_value=[(True, {"verdict": "PASSED"})]) as check:
+            (out,), stats = canonicalize_dataset([record])
+        check.assert_called_once()
+        self.assertEqual(check.call_args.args[0], ["gt"])
+        first, second = out["samples"]
+        self.assertIn("<answer>", first["generation"])
+        self.assertTrue(first["correct"] and first["canonicalized"])
+        self.assertEqual(second["generation"], open_think)
+        self.assertEqual((out["pass_rate"], out["num_correct_samples"], out["correct"]), (0.5, 1, True))
+        self.assertFalse(record["samples"][0]["correct"])
+        self.assertEqual(stats["not_rewritable"], 1)

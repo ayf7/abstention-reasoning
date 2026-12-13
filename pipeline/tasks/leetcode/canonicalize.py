@@ -5,6 +5,10 @@
 Each record's generation goes through `canonicalize`; rewritten records are
 re-verified and their `correct` / `metadata` replaced. Records that cannot be
 rewritten (thinking never closed, no code after it) are kept unchanged.
+
+`--sample-strategy all` records (one per prompt, with a `samples` list) are
+rewritten sample by sample, and their pass_rate / num_correct_samples / correct
+are recomputed from the re-scored samples.
 """
 
 import argparse
@@ -16,15 +20,20 @@ from pipeline.tasks.leetcode.task import LeetCodeTask, canonicalize
 
 
 def canonicalize_dataset(records: list[dict]) -> tuple[list[dict], Counter]:
-    rewritten = {i: g for i, r in enumerate(records) if (g := canonicalize(r["generation"])) is not None}
-    idx = list(rewritten)
-    scored = LeetCodeTask().check_correctness_batch([records[i]["ground_truth"] for i in idx],
-                                                    [rewritten[i] for i in idx])
-    out = [dict(r) for r in records]
-    for i, (ok, meta) in zip(idx, scored):
-        out[i].update(generation=rewritten[i], correct=ok, metadata=meta, canonicalized=True)
-    stats = Counter(r["metadata"]["verdict"] for r in out)
-    stats["not_rewritable"] = len(records) - len(idx)
+    out = [dict(r, samples=[dict(s) for s in r["samples"]]) if "samples" in r else dict(r) for r in records]
+    # (record holding the generation, ground truth); a sample's ground truth is its record's.
+    units = [(s, r["ground_truth"]) for r in out for s in r["samples"]] if out and "samples" in out[0] \
+        else [(r, r["ground_truth"]) for r in out]
+    rewritten = [(u, gt, g) for u, gt in units if (g := canonicalize(u["generation"])) is not None]
+    scored = LeetCodeTask().check_correctness_batch([gt for _, gt, _ in rewritten], [g for _, _, g in rewritten])
+    for (u, _, g), (ok, meta) in zip(rewritten, scored):
+        u.update(generation=g, correct=ok, metadata=meta, canonicalized=True)
+    for r in out:
+        if "samples" in r:
+            n = sum(s["correct"] for s in r["samples"])
+            r.update(pass_rate=n / len(r["samples"]), num_correct_samples=n, correct=n > 0)
+    stats = Counter((u.get("metadata") or {}).get("verdict") for u, _ in units)
+    stats["not_rewritable"] = len(units) - len(rewritten)
     return out, stats
 
 
