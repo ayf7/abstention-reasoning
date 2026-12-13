@@ -27,7 +27,8 @@
 #   INIT_DATA_NAME=NAME    initialization namespace (default: DATA_NAME)
 #   PIPELINE=STEP[,STEP...] steps to run, in pipeline order (default: train_rl)
 #   ABSTAIN_SCORE=N        fixed reward (lambda) for abstaining (default: 0.5)
-#   GEN_MODEL=HF_ID        SFT teacher (default: Qwen/Qwen3-14B)
+#   GEN_MODEL=HF_ID|PATH   SFT teacher (default: Qwen/Qwen3-14B); a local .../<run_id>/model
+#                          checkpoint names the SFT data after <run_id>
 #   GPUS=N                 data-parallel size for generation/evaluation (default: 1)
 #   NUM_HINTS=N            hint levels above the no-hint level (default: 5)
 #   HINT_MIX=SPEC          answering (0) and abstaining (1) shares (default: 0:0.7,1:0.3)
@@ -133,7 +134,12 @@ if [[ "${MAX_NEW_TOKENS}" != 2048 ]]; then
   LEN_TAG="-t${MAX_NEW_TOKENS}"
 fi
 PROBE_DIR="data/${DATA_NAME}/.scratch/${METHOD}_probe${LEN_TAG}"
-GEN_MODEL_SHORT="${GEN_MODEL##*/}"
+GEN_MODEL_SHORT="${GEN_MODEL%/}"
+# A local checkpoint (models/<data>/<method>_<stage>/<run_id>/model) is named by its run folder.
+if [[ "${GEN_MODEL_SHORT##*/}" == model ]]; then
+  GEN_MODEL_SHORT="${GEN_MODEL_SHORT%/model}"
+fi
+GEN_MODEL_SHORT="${GEN_MODEL_SHORT##*/}"
 SFT_SUFFIX="abstainmix-${GEN_MODEL_SHORT,,}${LEN_TAG}"
 
 # generate resumes from an existing output (single file or shards) and its .partial checkpoint.

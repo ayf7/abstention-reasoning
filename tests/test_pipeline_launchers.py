@@ -415,6 +415,20 @@ class Sys1JointPipelineLauncherTests(unittest.TestCase):
         self.assertEqual(builders[0][4],
                          "data/leetcode_o3/sft_datasets/sft_train__sys_1_joint__abstainmix-qwen3-14b-t4096.json")
 
+    def test_local_checkpoint_teacher_names_sft_data_by_run_folder(self):
+        teacher = "models/leetcode_o3/hint_reference_rl/12_08-hint_reference-qwen3-4b/model"
+        for method in ("sys_1_joint", "sys_2_rollback"):
+            with self.subTest(method=method):
+                commands = self.launch(
+                    method, f"GEN_MODEL={teacher}", "MAX_NEW_TOKENS=4096", "RESAMPLE_ROUNDS=0",
+                    "PIPELINE=sft_generate", task="leetcode", data_name="leetcode_o3", all_commands=True,
+                )
+                gens = [c for c in commands if c[2] == "generate"]
+                self.assertTrue(gens and all(g[g.index("--model") + 1] == teacher for g in gens))
+                builders = [c for c in commands if c[1] == "scripts.build_sys_2_rollback_sft"]
+                self.assertEqual(builders[0][4], f"data/leetcode_o3/sft_datasets/sft_train__{method}"
+                                 "__abstainmix-12_08-hint_reference-qwen3-4b-t4096.json")
+
     def test_independent_run_overrides_and_reward_reach_rl_and_evaluation(self):
         commands = self.launch(
             "sys_1_joint", "RUN_ID_SFT=old-sft", "RUN_ID_RL=chosen-rl", "ABSTAIN_SCORE=0.7",
