@@ -7,7 +7,7 @@
 # create_prompts: sys_2_rollback prompts (every hint level 0..k of each problem, like
 #   hint_reference), plus hint_reference prompts of sft_{train,val} under .scratch for the probe.
 # sft_generate: GEN_MODEL samples 8 attempts per sft row (the probe); the hardest hint_mix[1]
-#   share of rows abstain (a failed attempt cut after a paragraph break + <request></request>),
+#   share of rows abstain (a failed attempt cut after a line break + <request></request>),
 #   the rest answer (a correct attempt); answer rows with no correct attempt are resampled up
 #   to resample_rounds times (scripts/build_sys_2_rollback_sft.py). LeetCode probes are
 #   canonicalized first (pipeline.tasks.leetcode.canonicalize: fenced code after </think> is

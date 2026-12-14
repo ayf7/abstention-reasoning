@@ -650,6 +650,32 @@ class GeneratorAbstainTests(unittest.TestCase):
 
 
 class Sys2RollbackSftTests(unittest.TestCase):
+    def test_cut_points_include_single_newlines_only_before_think_closes(self):
+        cut_points = load_module("scripts/build_sys_2_rollback_sft.py", "build_s2r_cuts").cut_points
+        for generation, expected in [
+            ("a\nb\n</think>\n<answer>\n2</answer>", [2, 4]),
+            ("a\n  b</think>", [2]),
+            ("a\n\nb</think>", [2, 3]),
+            ("a</think>\n<answer>2</answer>", []),
+            ("a", []),
+        ]:
+            with self.subTest(generation=generation):
+                self.assertEqual(cut_points(generation), expected)
+
+    def test_single_line_break_keeps_failed_samples_for_abstention(self):
+        build = load_module("scripts/build_sys_2_rollback_sft.py", "build_s2r_lines").build
+        prompt = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "<think>\n"}]
+        prompts = [{"index": 0, "source_index": 0, "hint_level": 0, "prompt": prompt}]
+        for generation in ("a\nb</think><answer>2</answer>", "a\n</think><answer>2</answer>"):
+            with self.subTest(generation=generation):
+                wrong = {"generation": generation, "correct": False, "token_count": 5}
+                probe = [{**prompts[0], "num_samples": 1, "pass_rate": 0.0, "samples": [wrong]}]
+                out, missing, stats = build(probe, [], prompts, {1: 1.0}, "<request></request>", 0)
+                self.assertEqual(len(out), 1)
+                self.assertTrue(out[0]["abstained"])
+                self.assertEqual(out[0]["generation"], "a\n<request></request>")
+                self.assertEqual((missing, stats["L0_abstain"]), ([], 1))
+
     def test_hardest_rows_abstain_and_answer_rows_need_a_correct_sample(self):
         build = load_module("scripts/build_sys_2_rollback_sft.py", "build_s2r_test").build
         prefix = {"role": "assistant", "content": "<think>\n"}
@@ -671,7 +697,7 @@ class Sys2RollbackSftTests(unittest.TestCase):
         for r in out:
             self.assertEqual((r["index"], r["prompt"]), (10 + r["source_index"], prompt("s2r")))
             if r["abstained"]:
-                self.assertTrue(r["generation"].endswith("\n\n<request></request>"))
+                self.assertTrue(r["generation"].endswith("\n<request></request>"))
                 self.assertNotIn("</think>", r["generation"])
         # With 3 answer rows, row 3 (pass rate 0, ranked after row 2) answers but has no correct
         # sample until a resampling round supplies one.

@@ -14,7 +14,7 @@ rest (key 0) answer. Both get the sys_2_rollback prompt; no hint is ever supplie
 
 - key 0: a random correct sample.
 - key 1: a random failed sample (any failure, including a truncated one), cut after a random
-  paragraph break of its thinking and followed by the method's abstain tag
+  line break of its thinking and followed by the method's abstain tag
   (<request></request>); marked abstained. LeetCode probes should be canonicalized first
   (pipeline.tasks.leetcode.canonicalize), so a correct answer without <answer> tags is not
   counted as a failure.
@@ -28,7 +28,7 @@ hint_reference prompts PROBE.json was generated from) of the key-0 rows that sti
 sample, for the next resampling round (empty when none do).
 
 With --method sys_1_joint, abstention is just the request tag, before any thinking.
-A failed sample is still required, but no paragraph break is needed.
+A failed sample is still required, but no line break is needed.
 """
 
 import argparse
@@ -44,7 +44,7 @@ from pipeline.core.method import Method
 
 METHOD = "sys_2_rollback"
 ABSTAIN_SHARE_TOLERANCE = 0.05
-_PARAGRAPH = re.compile(r"\n\n(?=\S)")
+_LINE_BREAK = re.compile(r"\n")
 
 
 def profile_of(records: list[dict]) -> DifficultyProfile:
@@ -72,9 +72,9 @@ def regenerate(generation: str, old_prompt: list[dict], new_prompt: list[dict]) 
 
 
 def cut_points(generation: str) -> list[int]:
-    """Ends of the paragraph breaks inside the thinking, where an abstain tag can start."""
+    """Ends of the line breaks inside the thinking, where an abstain tag can start."""
     thinking = generation.partition("</think>")[0]
-    return [m.end() for m in _PARAGRAPH.finditer(thinking)]
+    return [m.end() for m in _LINE_BREAK.finditer(thinking)]
 
 
 def build(probe: list[dict], extras: list[list[dict]], prompts: list[dict], mix: dict[int, float],
