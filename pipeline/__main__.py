@@ -18,6 +18,7 @@ Commands:
     convert_checkpoint          Convert FSDP/Megatron checkpoint to HuggingFace format
     evaluate                    Evaluate model and compute metrics
     evaluate_runtime            Benchmark correct LeetCode answers against gold
+    chain                       Chain fixed-hint evaluations into interactions
 
 Examples:
     # List available tasks and methods
@@ -376,6 +377,17 @@ def cmd_evaluate(args):
         compose_k=args.compose_k,
         checkpoint_every=getattr(args, "checkpoint_every", 100),
         no_abstain=args.no_abstain,
+    )
+
+
+def cmd_chain(args):
+    """Chain existing fixed-hint evaluations."""
+    commands.chain(
+        task_name=args.task,
+        method_name=args.method,
+        results_path=Path(args.results),
+        output_path=Path(args.output) if args.output else None,
+        max_hints=args.max_hints,
     )
 
 
@@ -898,6 +910,14 @@ def main():
     p.add_argument("--checkpoint-every", type=int, default=100,
                    help="Raw-generation checkpoint size (default: 100; 0 disables)")
     p.set_defaults(func=cmd_evaluate)
+
+    p = subparsers.add_parser("chain", help="Chain fixed-hint eval samples into full interactions")
+    p.add_argument("--task", required=True, help="Task name")
+    p.add_argument("--method", required=True, help="Method whose abstention policy controls escalation")
+    p.add_argument("--results", required=True, help="Existing fixed-hint evaluation JSON")
+    p.add_argument("--output", help="Output path (default: {results_stem}_chained.json)")
+    p.add_argument("--max-hints", type=int, help="Maximum hint level (default: all available levels)")
+    p.set_defaults(func=cmd_chain)
 
     p = subparsers.add_parser(
         "evaluate_runtime",

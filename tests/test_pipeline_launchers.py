@@ -456,3 +456,29 @@ class Sys1JointPipelineLauncherTests(unittest.TestCase):
         )["train_sft"]
         self.assertEqual(sft[sft.index("--base-model") + 1], init)
         self.assertNotIn("--strip-think-tokens", sft)
+
+
+class ChainPipelineLauncherTests(unittest.TestCase):
+    launch = PipelineLauncherTests.launch
+
+    def test_optional_chain_uses_the_rl_evaluation_across_methods_and_tasks(self):
+        for method in ("sys_1_joint", "sys_2_rollback"):
+            for task in ("math", "countdown", "leetcode"):
+                for pipeline in ("chain", "evaluate,chain", "evaluate"):
+                    with self.subTest(method=method, task=task, pipeline=pipeline):
+                        data_name = f"{task}_test"
+                        commands = self.launch(
+                            method, "RUN_ID_SFT=unrelated-sft", "RUN_ID_RL=chosen-rl",
+                            "NUM_HINTS=3", f"PIPELINE={pipeline}", task=task,
+                            data_name=data_name, all_commands=True,
+                        )
+                        self.assertEqual([c[2] for c in commands], pipeline.split(","))
+                        if "chain" in pipeline:
+                            args = commands[-1]
+                            self.assertEqual(args[args.index("--method") + 1], method)
+                            self.assertEqual(args[args.index("--task") + 1], task)
+                            self.assertEqual(args[args.index("--max-hints") + 1], "3")
+                            self.assertEqual(
+                                args[args.index("--results") + 1],
+                                f"models/{data_name}/{method}_rl/chosen-rl/evals/eval_10s.json",
+                            )

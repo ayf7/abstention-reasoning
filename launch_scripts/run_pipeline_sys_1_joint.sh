@@ -13,7 +13,7 @@
 # Required with train_sft: INIT_RUN_ID=ID (hint_reference RL folder).
 # Optional:
 #   INIT_DATA_NAME=NAME    initialization namespace (default: DATA_NAME)
-#   PIPELINE=STAGES        comma-separated stages above (default: train_rl)
+#   PIPELINE=STAGES        comma-separated stages above; optional chain follows evaluate (default: train_rl)
 #   ABSTAIN_SCORE=N        fixed abstention reward (default: 0.5)
 #   GEN_MODEL=HF_ID|PATH   SFT teacher (default: Qwen/Qwen3-14B); a local .../<run_id>/model
 #                          checkpoint names the SFT data after <run_id>
@@ -97,7 +97,7 @@ INIT_DATA_NAME="${INIT_DATA_NAME:-${DATA_NAME}}"
 TODAY="$(date +%m_%d)"
 RUN_ID_SFT="${RUN_ID_SFT:-${TODAY}-${METHOD}-${MODEL}}"
 RUN_ID_RL="${RUN_ID_RL:-${TODAY}-${METHOD}-${MODEL}_r${ABSTAIN_SCORE}}"
-STEPS=(create_prompts sft_generate train_sft train_rl evaluate)
+STEPS=(create_prompts sft_generate train_sft train_rl evaluate chain)
 IFS=',' read -ra REQUESTED <<< "${PIPELINE}"
 for step in "${REQUESTED[@]}"; do
   if [[ " ${STEPS[*]} " != *" ${step} "* ]]; then
@@ -229,4 +229,10 @@ if wants evaluate; then
   python -m pipeline evaluate --task "${TASK}" --method "${METHOD}" --run-id "${RUN_ID_RL}" \
     --data-name "${DATA_NAME}" --model rl \
     --data-parallel-size "${GPUS}" --async --num-samples 10 --max-new-tokens "${MAX_NEW_TOKENS}"
+fi
+
+if wants chain; then
+  EVAL_MODEL="$(method_model_path "${DATA_NAME}" "${METHOD}" rl "${RUN_ID_RL}")"
+  python -m pipeline chain --task "${TASK}" --method "${METHOD}" \
+    --results "${EVAL_MODEL%/model}/evals/eval_10s.json" --max-hints "${NUM_HINTS}"
 fi
