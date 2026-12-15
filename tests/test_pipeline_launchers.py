@@ -1,5 +1,4 @@
 import os
-import re
 import subprocess
 import tempfile
 import unittest
@@ -7,21 +6,21 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-METHOD_PATHS = ROOT / "launch_scripts" / "lib" / "method_paths.sh"
 
 
 class PipelineLauncherTests(unittest.TestCase):
     def launch(self, method, *options, task="math", model="qwen3-4b",
-               data_name=None, all_commands=False, existing=(), check=True):
+               data_name=None, all_commands=False, existing=(), check=True, links=None, inspect=None):
         """Run a launcher with python/date stubbed, from a scratch working directory.
 
-        Launchers resolve artifact paths relative to the working directory, falling
-        back to legacy-named artifacts that exist there; `existing` creates such
-        artifacts (relative paths: .json files, otherwise directories) first."""
+        Launchers resolve artifact paths relative to the working directory; `existing`
+        creates artifacts there first (relative paths: .json files, otherwise directories)."""
         with tempfile.TemporaryDirectory() as directory:
             python = Path(directory) / "python"
             python.write_text(
-                '#!/bin/bash\nprintf "%s\\n" "$@"\n'
+                '#!/bin/bash\n'
+                'if [[ "$1" == -c ]]; then echo "annotated:$4:$5:$6:$7:$8"; exit; fi\n'
+                'printf "%s\\n" "$@"\n'
                 'case "$3" in\n'
                 '  train_sft) echo 12_05 > "$TEST_DATE" ;;\n'
                 '  train_rl) echo 12_06 > "$TEST_DATE" ;;\n'
@@ -37,11 +36,18 @@ class PipelineLauncherTests(unittest.TestCase):
                 path = Path(directory) / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch() if path.suffix == ".json" else path.mkdir()
+            for relative, target in (links or {}).items():
+                path = Path(directory) / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(target)
             script = {
                 "no_hint_reference": "run_pipeline_no_hint_reference.sh",
                 "hint_reference": "run_pipeline_hint_reference.sh",
+                "sys_2_continue": "run_pipeline_sys_2_continue.sh",
                 "sys_2_rollback": "run_pipeline_sys_2_rollback.sh",
                 "sys_1_joint": "run_pipeline_sys_1_joint.sh",
+                "no_hint_reference_composed": "run_pipeline_no_hint_reference_composed.sh",
+                "hint_reference_composed": "run_pipeline_hint_reference_composed.sh",
             }[method]
             values = (
                 task, model, "Qwen/Qwen3-4B-Base",
@@ -71,6 +77,8 @@ class PipelineLauncherTests(unittest.TestCase):
                 result.check_returncode()
             else:
                 return result
+            if inspect is not None:
+                inspect(Path(directory))
         commands = [
             ["-m", *command.splitlines()]
             for command in result.stdout.split("-m\n")[1:]
@@ -182,7 +190,7 @@ class PipelineLauncherTests(unittest.TestCase):
     def test_named_arg_launchers_reject_positional_and_missing_args(self):
         for method, args in (
             (method, args)
-            for method in ("no_hint_reference", "hint_reference")
+            for method in ("no_hint_reference", "hint_reference", "sys_2_continue")
             for args in (
             ["math", "qwen3-4b", "Qwen/Qwen3-4B-Base", "math_o3"],
             ["TASK=math", "MODEL=qwen3-4b", "HF_MODEL=Qwen/Qwen3-4B-Base"],
@@ -195,35 +203,102 @@ class PipelineLauncherTests(unittest.TestCase):
                 result = subprocess.run(["bash", script, *args], capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0)
 
-    def test_launchers_fall_back_to_legacy_artifacts_and_prefer_canonical(self):
-        legacy_sft = "models/math_o3/method_ac_sft/qwen3-4b"
-        canonical_sft = "models/math_o3/hint_reference_sft/qwen3-4b"
-        for existing, rl_sft in (
-            ((), canonical_sft),
-            ((legacy_sft,), legacy_sft),
-            ((legacy_sft, canonical_sft), canonical_sft),
-        ):
-            with self.subTest(existing=existing):
+    def test_launchers_never_read_legacy_artifacts(self):
+        for method, legacy in (("no_hint_reference", "baseline"), ("hint_reference", "method_ac"),
+                               ("sys_2_continue", "method_b")):
+            with self.subTest(method=method):
                 rl = self.launch(
-                    "hint_reference", "RUN_ID_SFT=qwen3-4b", "PIPELINE=train_rl",
-                    existing=existing,
+                    method, "RUN_ID_SFT=qwen3-4b", "PIPELINE=train_rl",
+                    existing=(f"models/math_o3/{legacy}_sft/qwen3-4b/model",),
                 )["train_rl"]
-                self.assertEqual(rl[rl.index("--sft-model") + 1], f"{rl_sft}/model")
-                self.assertEqual(rl[rl.index("--method") + 1], "hint_reference")
+                self.assertEqual(
+                    rl[rl.index("--sft-model") + 1], f"models/math_o3/{method}_sft/qwen3-4b/model"
+                )
 
-    def test_bash_legacy_names_mirror_python(self):
-        from pipeline.core.method_names import LEGACY_ARTIFACT_NAMES
+    def test_sys_2_continue_pins_run_ids_and_starts_from_no_hint_reference_rl(self):
+        init = "models/math_o3/no_hint_reference_rl/12_01-no_hint_reference-qwen3-4b"
+        dated = "12_04-sys_2_continue-qwen3-4b"
+        for extra, sft_id, rl_id in (
+            ((), dated, f"{dated}_quad-a1.5_b0.05"),
+            (("ALPHA=1", "BASE=0"), dated, f"{dated}_quad-a1_b0"),
+            (("RUN_ID_SFT=11_20-sys_2_continue-qwen3-4b",),
+             "11_20-sys_2_continue-qwen3-4b", f"{dated}_quad-a1.5_b0.05"),
+            (("RUN_ID_SFT=custom-sft", "RUN_ID_RL=custom-rl"), "custom-sft", "custom-rl"),
+        ):
+            with self.subTest(extra=extra):
+                commands = self.launch(
+                    "sys_2_continue", "INIT_RUN_ID=12_01-no_hint_reference-qwen3-4b", *extra,
+                    "PIPELINE=train_sft,train_rl,evaluate", existing=(f"{init}/model",),
+                )
+                sft_args, rl_args = commands["train_sft"], commands["train_rl"]
+                eval_args = commands["evaluate"]
+                self.assertEqual(sft_args[sft_args.index("--base-model") + 1], f"{init}/model")
+                self.assertEqual(sft_args[sft_args.index("--run-id") + 1], sft_id)
+                self.assertEqual(sft_args[sft_args.index("--experiment-name") + 1], sft_id)
+                self.assertEqual(rl_args[rl_args.index("--run-id") + 1], sft_id)
+                self.assertEqual(
+                    rl_args[rl_args.index("--sft-model") + 1],
+                    f"models/math_o3/sys_2_continue_sft/{sft_id}/model",
+                )
+                self.assertEqual(rl_args[rl_args.index("--experiment-name") + 1], rl_id)
+                self.assertEqual(eval_args[eval_args.index("--run-id") + 1], rl_id)
 
-        case_labels = re.findall(r"^\s+(\w+)\) echo \w+ ;;$", METHOD_PATHS.read_text(), re.M)
-        self.assertEqual(set(case_labels), set(LEGACY_ARTIFACT_NAMES))
-        names = [*LEGACY_ARTIFACT_NAMES, "method_b_abs", "baseline"]
-        result = subprocess.run(
-            ["bash", "-c", f'source "{METHOD_PATHS}"; for n in "$@"; do echo "$n=$(legacy_artifact_name "$n")"; done',
-             "_", *names],
-            capture_output=True, text=True, check=True,
+    def test_sys_2_continue_sft_data_is_named_by_gen_model(self):
+        init = "models/math_o3/no_hint_reference_rl/12_01-no_hint_reference-qwen3-4b/model"
+        for extra, desc in (
+            ((), "hintmix-qwen3-14b"),
+            (("GEN_MODEL=Qwen/Qwen3-32B", "SFT_DATA_SUFFIX=mix2"), "mix2-qwen3-32b"),
+        ):
+            with self.subTest(extra=extra):
+                commands = self.launch(
+                    "sys_2_continue", "INIT_RUN_ID=12_01-no_hint_reference-qwen3-4b", *extra,
+                    "PIPELINE=sft_generate,train_sft", existing=(init,), all_commands=True,
+                )
+                outputs = [c[c.index("--output") + 1] for c in commands
+                           if "--hint-schedule" in c]
+                self.assertEqual(outputs, [
+                    f"data/math_o3/sft_datasets/{split}__sys_2_continue__{desc}.json"
+                    for split in ("sft_train", "sft_val")
+                ])
+                sft = next(c for c in commands if c[2] == "train_sft")
+                self.assertEqual(sft[sft.index("--dataset") + 1], outputs[0])
+                self.assertEqual(sft[sft.index("--eval-dataset") + 1], outputs[1])
+
+    def test_sys_2_continue_hint_mix_depends_on_data_name(self):
+        for data_name, extra, mix, max_hints in (
+            ("math_o2", (), "0:0.4,1:0.3,2:0.3", "2"),
+            ("countdown_o2", (), "0:0.3,1:0.2,2:0.2,3:0.2,4:0.15,5:0.15", "5"),
+            ("countdown_o2", ("HINT_MIX=0:0.5,1:0.2,3:0.3",), "0:0.5,1:0.2,3:0.3", "3"),
+        ):
+            with self.subTest(data_name=data_name, extra=extra):
+                commands = self.launch(
+                    "sys_2_continue", *extra, "PIPELINE=sft_generate",
+                    data_name=data_name, all_commands=True,
+                )
+                hinted = [c for c in commands if "--hint-schedule" in c]
+                self.assertTrue(hinted)
+                for c in hinted:
+                    self.assertEqual(c[c.index("--hint-mix") + 1], mix)
+                    self.assertEqual(c[c.index("--max-hints") + 1], max_hints)
+
+    def test_sys_2_continue_evaluate_only_reads_rl_run_id(self):
+        args = self.launch(
+            "sys_2_continue", "RUN_ID_RL=11_30-sys_2_continue-qwen3-4b_quad-a0.5_b0.1",
+            "PIPELINE=evaluate",
+        )["evaluate"]
+        self.assertEqual(
+            args[args.index("--run-id") + 1], "11_30-sys_2_continue-qwen3-4b_quad-a0.5_b0.1"
         )
-        expected = [f"{n}={LEGACY_ARTIFACT_NAMES.get(n, '')}" for n in names]
-        self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_sys_2_continue_train_sft_requires_existing_init(self):
+        for extra in ((), ("INIT_RUN_ID=missing",)):
+            with self.subTest(extra=extra):
+                result = self.launch(
+                    "sys_2_continue", *extra, "PIPELINE=train_sft", check=False
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("no_hint_reference", result.stderr)
+                self.assertNotIn("-m\n", result.stdout)
 
 
 class RollbackPipelineLauncherTests(unittest.TestCase):
@@ -262,6 +337,37 @@ class RollbackPipelineLauncherTests(unittest.TestCase):
                 self.assertTrue(gens)
                 self.assertTrue(all(g[g.index("--max-new-tokens") + 1] == "2048" for g in gens))
 
+    def test_teacher_token_limits_do_not_override_rl_or_evaluation(self):
+        for method in ("sys_1_joint", "sys_2_rollback"):
+            for task in ("math", "countdown", "leetcode"):
+                for options, length in (((), "2048"), (("MAX_NEW_TOKENS=4096",), "4096"),
+                                        (("MAX_NEW_TOKENS=6144",), "6144")):
+                    with self.subTest(method=method, task=task, length=length):
+                        commands = self.launch(
+                            method, *options, "RESAMPLE_ROUNDS=0", "CALIBRATE=0",
+                            "PIPELINE=sft_generate,train_rl,evaluate",
+                            task=task, all_commands=True,
+                        )
+                        for args in commands:
+                            if args[2] == "generate":
+                                self.assertEqual(args[args.index("--max-new-tokens") + 1], length)
+                        rl = next(c for c in commands if c[2] == "train_rl")
+                        self.assertFalse(any("max_response_length=" in arg for arg in rl))
+                        self.assertNotIn("--max-response-length", rl)
+                        ev = next(c for c in commands if c[2] == "evaluate")
+                        self.assertNotIn("--max-new-tokens", ev)
+
+    def test_all_launchers_delegate_eval_limits_to_saved_training_config(self):
+        for method in (
+            "no_hint_reference", "hint_reference", "sys_2_continue",
+            "sys_1_joint", "sys_2_rollback",
+        ):
+            for task in ("math", "countdown", "leetcode"):
+                with self.subTest(method=method, task=task):
+                    options = ("THINK_BUDGET=3072",) if method == "sys_2_continue" else ()
+                    args = self.launch(method, *options, "PIPELINE=evaluate", task=task)["evaluate"]
+                    self.assertNotIn("--max-new-tokens", args)
+
     def test_token_lengths_are_passed_explicitly_and_tag_sft_data(self):
         init = "models/leetcode_o3/hint_reference_rl/reference/model"
         commands = self.launch(
@@ -270,7 +376,7 @@ class RollbackPipelineLauncherTests(unittest.TestCase):
             "PIPELINE=sft_generate,train_sft,evaluate",
             task="leetcode", data_name="leetcode_o3", existing=(init,), all_commands=True,
         )
-        gens = [c for c in commands if c[2] in ("generate", "evaluate")]
+        gens = [c for c in commands if c[2] == "generate"]
         self.assertEqual({g[g.index("--max-new-tokens") + 1] for g in gens}, {"4096"})
         probes = [c[2] for c in commands if c[1] == "scripts.build_sys_2_rollback_sft"]
         self.assertTrue(all(p.startswith("data/leetcode_o3/.scratch/sys_2_rollback_probe-t4096/") for p in probes))
@@ -291,10 +397,12 @@ class RollbackPipelineLauncherTests(unittest.TestCase):
             (("RUN_ID_SFT=custom-sft", "RUN_ID_RL=custom-rl"), "custom-sft", "custom-rl"),
         ):
             init = "models/math_o2/hint_reference_rl/reference/model"
+            ref_eval = "models/math_o2/hint_reference_rl/reference/evals/rl_val_10s.json"
             with self.subTest(extra=extra):
                 commands = self.launch(
                     "sys_2_rollback", "INIT_RUN_ID=reference", *extra,
-                    "PIPELINE=train_sft,train_rl,evaluate", data_name="math_o2", existing=(init,),
+                    "PIPELINE=train_sft,train_rl,evaluate", data_name="math_o2",
+                    existing=(init, ref_eval),
                 )
                 sft, rl, evaluation = (commands[c] for c in ("train_sft", "train_rl", "evaluate"))
                 self.assertEqual(sft[sft.index("--run-id") + 1], sft_id)
@@ -310,7 +418,7 @@ class RollbackPipelineLauncherTests(unittest.TestCase):
 
     def test_separate_rl_and_evaluation_invocations_use_exact_ids(self):
         commands = self.launch(
-            "sys_2_rollback", "RUN_ID_SFT=older-sft", "PIPELINE=train_rl",
+            "sys_2_rollback", "RUN_ID_SFT=older-sft", "CALIBRATE=0", "PIPELINE=train_rl",
         )
         rl = commands["train_rl"]
         self.assertEqual(
@@ -368,7 +476,8 @@ class Sys1JointPipelineLauncherTests(unittest.TestCase):
                 commands = self.launch(
                     "sys_1_joint", "INIT_RUN_ID=reference", "RESAMPLE_ROUNDS=0",
                     "PIPELINE=create_prompts,sft_generate,train_sft,train_rl,evaluate",
-                    task=task, data_name=data_name, existing=(init,), all_commands=True,
+                    task=task, data_name=data_name, all_commands=True,
+                    existing=(init, f"models/{data_name}/hint_reference_rl/reference/evals/rl_val_10s.json"),
                 )
                 creates = [c for c in commands if c[2] == "create_prompts"]
                 self.assertEqual([c[c.index("--method") + 1] for c in creates],
@@ -402,7 +511,7 @@ class Sys1JointPipelineLauncherTests(unittest.TestCase):
             "PIPELINE=create_prompts,sft_generate,train_sft,evaluate",
             task="leetcode", data_name="leetcode_o3", existing=(init,), all_commands=True,
         )
-        gens = [c for c in commands if c[2] in ("generate", "evaluate")]
+        gens = [c for c in commands if c[2] == "generate"]
         self.assertEqual({g[g.index("--max-new-tokens") + 1] for g in gens}, {"4096"})
         builders = [c for c in commands if c[1] == "scripts.build_sys_2_rollback_sft"]
         probe_dir = "data/leetcode_o3/.scratch/sys_1_joint_probe-t4096/"
@@ -432,7 +541,7 @@ class Sys1JointPipelineLauncherTests(unittest.TestCase):
     def test_independent_run_overrides_and_reward_reach_rl_and_evaluation(self):
         commands = self.launch(
             "sys_1_joint", "RUN_ID_SFT=old-sft", "RUN_ID_RL=chosen-rl", "ABSTAIN_SCORE=0.7",
-            "PIPELINE=train_rl,evaluate",
+            "CALIBRATE=0", "PIPELINE=train_rl,evaluate",
         )
         rl, ev = commands["train_rl"], commands["evaluate"]
         self.assertEqual(rl[rl.index("--sft-model") + 1], "models/math_o3/sys_1_joint_sft/old-sft/model")
@@ -456,6 +565,165 @@ class Sys1JointPipelineLauncherTests(unittest.TestCase):
         )["train_sft"]
         self.assertEqual(sft[sft.index("--base-model") + 1], init)
         self.assertNotIn("--strip-think-tokens", sft)
+
+
+class HintTargetLauncherTests(unittest.TestCase):
+    launch = PipelineLauncherTests.launch
+    REF = "models/math_o2/hint_reference_rl/{run}/evals/rl_val_10s{tag}.json"
+
+    def ref_eval(self, run="reference", tag=""):
+        return self.REF.format(run=run, tag=tag)
+
+    def stages(self, commands):
+        return [c[2] if c[1] == "pipeline" else c[1] for c in commands]
+
+    def test_abstainers_annotate_rl_val_right_before_train_rl(self):
+        for method in ("sys_2_rollback", "sys_1_joint"):
+            for extra, run, tokens, threshold in (
+                (("INIT_RUN_ID=reference",), "reference", "2048", "0.5"),
+                (("INIT_RUN_ID=reference", "HINT_REF_RUN_ID=other", "HINT_REF_TOKENS=4096",
+                  "HINT_REF_THRESHOLD=0.3"), "other", "4096", "0.3"),
+                (("INIT_RUN_ID=x", "INIT_DATA_NAME=elsewhere", "HINT_REF_RUN_ID=reference"),
+                 "reference", "2048", "0.5"),
+            ):
+                with self.subTest(method=method, extra=extra):
+                    tag = "" if tokens == "2048" else f"_t{tokens}"
+                    commands = self.launch(
+                        method, *extra, "PIPELINE=create_prompts,train_rl,evaluate",
+                        data_name="math_o2", existing=(self.ref_eval(run, tag),), all_commands=True,
+                    )
+                    stages = self.stages(commands)
+                    i = stages.index("annotate_val")
+                    self.assertEqual(stages[i + 1], "train_rl")
+                    self.assertLess(max(j for j, s in enumerate(stages) if s == "create_prompts"), i)
+                    args = commands[i]
+                    for flag, value in (("--task", "math"), ("--method", method),
+                                        ("--data-name", "math_o2"), ("--ref-run-id", run),
+                                        ("--ref-max-new-tokens", tokens), ("--threshold", threshold)):
+                        self.assertEqual(args[args.index(flag) + 1], value)
+                    train = commands[i + 1]
+                    self.assertEqual(train[train.index("--val-prompts") + 1],
+                                     f"annotated:{method}:math_o2:{run}:{tokens}:{threshold}")
+                    self.assertIn("--save-hint-pareto", train)
+                    self.assertIn("actor_rollout_ref.rollout.val_kwargs.n=4", train)
+
+    def test_abstainers_fail_fast_without_reference_and_calibrate_0_skips(self):
+        for method in ("sys_2_rollback", "sys_1_joint"):
+            for extra, message in (
+                (("INIT_RUN_ID=reference",), "python -m pipeline evaluate"),
+                (("INIT_RUN_ID=reference", "HINT_REF_TOKENS=4096"), "rl_val_10s_t4096.json"),
+                ((), "HINT_REF_RUN_ID"),
+                (("INIT_RUN_ID=reference", "INIT_DATA_NAME=elsewhere"), "HINT_REF_RUN_ID"),
+                (("INIT_RUN_ID=reference", "CALIBRATE=yes"), "CALIBRATE"),
+            ):
+                with self.subTest(method=method, extra=extra):
+                    result = self.launch(
+                        method, *extra, "PIPELINE=create_prompts,train_rl",
+                        data_name="math_o2", check=False,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn("-m\n", result.stdout)
+            with self.subTest(method=method, calibrate=0):
+                commands = self.launch(
+                    method, "INIT_RUN_ID=reference", "CALIBRATE=0", "PIPELINE=train_rl",
+                    data_name="math_o2", all_commands=True,
+                )
+                self.assertEqual(self.stages(commands), ["train_rl"])
+                self.assertNotIn("--save-hint-pareto", commands[0])
+                self.assertNotIn("--val-prompts", commands[0])
+                self.assertIn("actor_rollout_ref.rollout.val_kwargs.n=1", commands[0])
+            with self.subTest(method=method, without_train_rl=True):
+                commands = self.launch(method, "PIPELINE=evaluate", data_name="math_o2", all_commands=True)
+                self.assertEqual(self.stages(commands), ["evaluate"])
+
+    def test_sys_2_continue_annotates_only_when_reference_is_given(self):
+        commands = self.launch(
+            "sys_2_continue", "PIPELINE=train_rl,evaluate", data_name="math_o2", all_commands=True,
+        )
+        self.assertEqual(self.stages(commands), ["train_rl", "evaluate"])
+        self.assertNotIn("--save-hint-pareto", commands[0])
+        self.assertNotIn("--val-prompts", commands[0])
+        self.assertIn("actor_rollout_ref.rollout.val_kwargs.n=1", commands[0])
+        commands = self.launch(
+            "sys_2_continue", "HINT_REF_RUN_ID=reference", "PIPELINE=train_rl,evaluate",
+            data_name="math_o2", existing=(self.ref_eval(),), all_commands=True,
+        )
+        self.assertEqual(self.stages(commands), ["annotate_val", "train_rl", "evaluate"])
+        self.assertEqual(commands[0][commands[0].index("--method") + 1], "sys_2_continue")
+        self.assertEqual(commands[1][commands[1].index("--val-prompts") + 1],
+                         "annotated:sys_2_continue:math_o2:reference:2048:0.5")
+        self.assertIn("--save-hint-pareto", commands[1])
+        self.assertIn("--save-hint-bests", commands[1])
+        self.assertIn("actor_rollout_ref.rollout.val_kwargs.n=4", commands[1])
+        result = self.launch(
+            "sys_2_continue", "HINT_REF_RUN_ID=missing", "PIPELINE=train_rl",
+            data_name="math_o2", check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("python -m pipeline evaluate", result.stderr)
+        self.assertNotIn("-m\n", result.stdout)
+
+
+class EvalAllCheckpointsLauncherTests(unittest.TestCase):
+    launch = PipelineLauncherTests.launch
+
+    def run_dir(self, method):
+        return f"models/math_o2/{method}_rl/run"
+
+    def test_default_evaluates_only_the_rl_model(self):
+        for method in ("sys_2_continue", "sys_2_rollback", "sys_1_joint"):
+            with self.subTest(method=method):
+                run = self.run_dir(method)
+                commands = self.launch(
+                    method, "RUN_ID_RL=run", "PIPELINE=evaluate", data_name="math_o2",
+                    existing=(f"{run}/best", f"{run}/last"), all_commands=True,
+                )
+                self.assertEqual([c[c.index("--model") + 1] for c in commands], ["rl"])
+
+    def test_eval_all_ckpts_evaluates_each_distinct_checkpoint_and_links_aliases(self):
+        for method in ("sys_2_continue", "sys_2_rollback", "sys_1_joint"):
+            with self.subTest(method=method):
+                run = self.run_dir(method)
+                links = {}
+                commands = self.launch(
+                    method, "RUN_ID_RL=run", "EVAL_ALL_CKPTS=1", "PIPELINE=evaluate", data_name="math_o2",
+                    existing=(f"{run}/best", f"{run}/last", f"{run}/best_hint_0",
+                              f"{run}/hint_pareto/global_step_20", f"{run}/hint_pareto/global_step_40"),
+                    links={f"{run}/hint_pareto/global_step_60": "../best",
+                           f"{run}/best_combined": "best_hint_0",
+                           f"{run}/best_hint_acc": "hint_pareto/global_step_40"},
+                    inspect=lambda d: links.update(
+                        (p.name, os.readlink(p)) for p in (d / run / "evals").iterdir() if p.is_symlink()),
+                    all_commands=True,
+                )
+                labels = ("best_hint_0", "hint_pareto/global_step_20", "hint_pareto/global_step_40", "last")
+                self.assertEqual([c[c.index("--model") + 1] for c in commands],
+                                 ["rl"] + [f"{run}/{label}" for label in labels])
+                self.assertEqual([c[c.index("--output") + 1] for c in commands[1:]],
+                                 [f"{run}/evals/eval_10s__{label.replace('/', '-')}.json" for label in labels])
+                for command in commands[1:]:
+                    for flag, value in (("--method", method), ("--run-id", "run"), ("--num-samples", "10")):
+                        self.assertEqual(command[command.index(flag) + 1], value)
+                self.assertEqual(links, {
+                    "eval_10s__best_combined.json": "eval_10s__best_hint_0.json",
+                    "eval_10s__hint_pareto-global_step_60.json": "eval_10s.json",
+                    "eval_10s__best_hint_acc.json": "eval_10s__hint_pareto-global_step_40.json",
+                })
+
+    def test_abstainers_chain_every_extra_eval_when_enabled(self):
+        for method in ("sys_2_rollback", "sys_1_joint"):
+            run = self.run_dir(method)
+            evals = (f"{run}/evals/eval_10s.json", f"{run}/evals/eval_10s__last.json",
+                     f"{run}/evals/eval_10s__last_chained.json")
+            for flag, expected in (("EVAL_ALL_CKPTS=0", ["eval_10s.json"]),
+                                   ("EVAL_ALL_CKPTS=1", ["eval_10s.json", "eval_10s__last.json"])):
+                with self.subTest(method=method, flag=flag):
+                    commands = self.launch(
+                        method, "RUN_ID_RL=run", flag, "PIPELINE=chain", data_name="math_o2",
+                        existing=evals, all_commands=True,
+                    )
+                    self.assertEqual([Path(c[c.index("--results") + 1]).name for c in commands], expected)
 
 
 class ChainPipelineLauncherTests(unittest.TestCase):

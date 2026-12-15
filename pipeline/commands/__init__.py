@@ -20,6 +20,7 @@ from .data import (
 )
 from .inference import analyze, combine_verifier_eval, evaluate, evaluate_runtime, generate, generate_until_target
 from .chaining import chain
+from .hint_targets import annotate_val, select_hint_acc_run
 from .training import train_sft, train_classifier, train_rl, convert_checkpoint
 
 __all__ = [
@@ -38,6 +39,8 @@ __all__ = [
     "evaluate",
     "evaluate_runtime",
     "chain",
+    "annotate_val",
+    "select_hint_acc_run",
     "combine_verifier_eval",
     "analyze",
     # Training commands

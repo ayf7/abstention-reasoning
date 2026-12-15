@@ -1283,6 +1283,9 @@ def train_rl(
     data_name: str | None = None,
     models_name: str | None = None,
     save_hint_bests: bool = False,
+    save_hint_pareto: bool = False,
+    hint_pareto_eps: float | None = None,
+    hint_pareto_lambda: float | None = None,
     success_loss_weight: float | None = None,
     success_interval: int | None = None,
     success_update_backbone: bool | None = None,
@@ -1333,6 +1336,12 @@ def train_rl(
         models_name: Models directory name (default: data_name)
         save_hint_bests: Also retain winners for zero-hint validation accuracy and
             its equal-weight average with best_metric, plus the latest checkpoint.
+        save_hint_pareto: Also keep every checkpoint on the Pareto front of validation
+            accuracy vs. distance from the reference hint distribution (needs val prompts
+            annotated by annotate_val). Converted to hint_pareto/global_step_N/, with
+            best_hint_acc/ -> the member maximising acc - lambda * max(0, distance - eps).
+        hint_pareto_eps: Distance tolerance in hints per problem (default: 0.1).
+        hint_pareto_lambda: Accuracy given up per hint of excess distance (default: 1.0).
         success_loss_weight: Weight for prefix-success BCE (method_e default: 0.1).
         success_interval: Predict success every L response tokens (default: 10).
         success_update_backbone: Whether BCE also updates the backbone (default: True).
@@ -1413,13 +1422,17 @@ def train_rl(
         test_freq = 20 if success_only else (save_freq if save_freq > 0 else 25)
     if save_hint_bests and not save_best:
         raise ValueError("--save-hint-bests requires --save-best")
+    if save_hint_pareto and not save_best:
+        raise ValueError("--save-hint-pareto requires --save-best")
+    if (hint_pareto_eps is not None or hint_pareto_lambda is not None) and not save_hint_pareto:
+        raise ValueError("--hint-pareto-eps/--hint-pareto-lambda require --save-hint-pareto")
     if save_best and test_freq <= 0:
         raise ValueError("--save-best needs validation enabled; --test-freq must be > 0")
 
     # verl prunes checkpoints by recency. Best-saves only ever happen at
     # increasing steps and the final save is later still, so the two most recent
     # survivors are exactly the best and the last -- but only if room for two.
-    if save_hint_bests:
+    if save_hint_bests or save_hint_pareto:
         # The trainer protects metric winners rather than pruning by recency.
         max_ckpt_to_keep = None
     elif max_ckpt_to_keep is None:
@@ -1444,7 +1457,7 @@ def train_rl(
         actor_model = str(sft_model_path)
     elif method is not None and run_id:
         if success_only:
-            source = Method.load("method_ac_composed" if method.composed else HINT_REFERENCE, task_name)
+            source = Method.load("hint_reference_composed" if method.composed else HINT_REFERENCE, task_name)
             source.set_compose_k(method.compose_k if method.composed else None)
             actor_model = str(source.rl_model_path(models_name, run_id))
         else:
@@ -1502,6 +1515,14 @@ def train_rl(
     train_prompts_path = Path(train_prompts_path).resolve()
     if val_prompts_path is not None:
         val_prompts_path = Path(val_prompts_path).resolve()
+    if save_hint_pareto:
+        import pyarrow.parquet as pq
+
+        if val_prompts_path is None:
+            raise ValueError("--save-hint-pareto requires --val-prompts annotated by annotate_val")
+        missing = {"ref_problem_id", "ref_optimal_k"} - set(pq.read_schema(val_prompts_path).names)
+        if missing:
+            raise ValueError(f"--save-hint-pareto: {val_prompts_path} lacks {sorted(missing)}; run annotate_val")
     checkpoints_dir = Path(checkpoints_dir).resolve()
     rollouts_dir = Path(rollouts_dir).resolve()
     output_path = Path(output_path).parent.resolve() / Path(output_path).name
@@ -1711,6 +1732,9 @@ def train_rl(
     print(f"Wandb: {wandb}")
     if save_hint_bests:
         print("Checkpoint retention: best reward/selected metric, best hint_0 accuracy, best combined, and latest")
+    if save_hint_pareto:
+        print("Checkpoint retention: best reward/selected metric, the accuracy vs. hint-distance Pareto front, "
+              "and latest (optimizer state only for latest)")
     if success_loss_weight is not None:
         print(f"Prefix success: weight={success_loss_weight}, every {success_interval} tokens, "
               f"update_backbone={success_update_backbone}")
@@ -1802,6 +1826,8 @@ def train_rl(
         cmd.append(f"+trainer.best_ckpt_metric={best_metric}")
     if save_hint_bests:
         cmd.append("+trainer.save_hint_bests=True")
+    if save_hint_pareto:
+        cmd.append("+trainer.save_hint_pareto=True")
 
     # Shuffle seed for training data ordering
     if shuffle_seed is not None:
@@ -1961,9 +1987,10 @@ def train_rl(
                 return
             dest = run_root / label
             _clear(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
             if ckpt in converted_checkpoints:
                 target = converted_checkpoints[ckpt]
-                dest.symlink_to(target, target_is_directory=True)
+                dest.symlink_to(os.path.relpath(run_root / target, dest.parent), target_is_directory=True)
                 converted[label] = dest
                 print(f"{label}/ is the same checkpoint as {target}/ ({ckpt.name}); symlinked")
                 return
@@ -1982,6 +2009,27 @@ def train_rl(
                 if ckpt is None:
                     raise FileNotFoundError(f"{label} checkpoint global_step_{step} is missing from {checkpoints_dir}")
                 _convert(label, ckpt)
+
+        if save_hint_pareto:
+            from pipeline.commands.hint_targets import HINT_PARETO_FILE, relink_best_hint_acc
+            from pipeline.core.hint_targets import DEFAULT_PARETO_EPS, DEFAULT_PARETO_LAMBDA
+
+            pareto = json.loads((checkpoints_dir / HINT_PARETO_FILE).read_text())
+            _clear(run_root / "hint_pareto")
+            for member in pareto["front"]:
+                step = int(member["step"])
+                ckpt = next((d for d in checkpoint_dirs if get_step(d) == step), None)
+                if ckpt is None:
+                    raise FileNotFoundError(f"Pareto checkpoint global_step_{step} is missing from {checkpoints_dir}")
+                member["path"] = f"hint_pareto/global_step_{step}"
+                _convert(member["path"], ckpt)
+            pareto["val_prompts"] = str(val_prompts_path)
+            (run_root / HINT_PARETO_FILE).write_text(json.dumps(pareto, indent=1))
+            relink_best_hint_acc(
+                run_root,
+                DEFAULT_PARETO_EPS if hint_pareto_eps is None else hint_pareto_eps,
+                DEFAULT_PARETO_LAMBDA if hint_pareto_lambda is None else hint_pareto_lambda,
+            )
 
         _convert("last", last_ckpt)
 

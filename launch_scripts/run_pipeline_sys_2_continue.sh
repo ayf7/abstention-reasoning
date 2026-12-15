@@ -30,20 +30,30 @@
 #                            (default: the largest HINT_MIX key)
 #   SFT_DATA_SUFFIX=NAME     SFT data file suffix; the GEN_MODEL short name is appended,
 #                            e.g. hintmix-qwen3-14b (default: hintmix)
-#   THINK_BUDGET=N           train_rl think_budget and evaluate --max-new-tokens
+#   THINK_BUDGET=N           train_rl think_budget; evaluation reads the saved training config
 #                            (default: unset, the method's 2048)
 #   RUN_ID_SFT=ID            SFT run folder and wandb name that train_sft writes and train_rl
 #                            starts from (default: MM_DD-sys_2_continue-<MODEL>, today's date).
 #   RUN_ID_RL=ID             RL run folder and wandb name that train_rl writes and evaluate
 #                            reads (default: <today MM_DD>-sys_2_continue-<MODEL>_quad-a<ALPHA>_b<BASE>,
 #                            independent of RUN_ID_SFT, so an older SFT start gets a new RL name).
+#   HINT_REF_RUN_ID=ID       opt-in: before train_rl, annotate rl_val with hint targets from this
+#                            hint_reference RL run under models/<DATA_NAME>/ (default: unset, no annotation)
+#                            and validate on it with 4 samples, keeping the accuracy vs. hint-distance
+#                            Pareto front as hint_pareto/ and best_hint_acc/ beside best/
+#   HINT_REF_TOKENS=N        response budget of that eval: 2048 reads evals/rl_val_10s.json, others
+#                            evals/rl_val_10s_t<N>.json (default: 2048)
+#   HINT_REF_THRESHOLD=X     optimal hint level = smallest k with reference P(correct) > X (default: 0.5)
+#   EVAL_ALL_CKPTS=0|1       evaluate also runs on every other stored checkpoint (best_hint_0, best_combined,
+#                            hint_pareto/global_step_N, best_hint_acc, last) into evals/eval_10s__<label>.json (default: 0)
 # For train_rl alone, pass RUN_ID_SFT unless the SFT run is from today; for evaluate
 # alone, pass RUN_ID_RL with the existing RL folder name.
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/hint_target.sh"
 
-usage() { sed -n '2,41p' "$0" >&2; exit 1; }
+usage() { sed -n '2,50p' "$0" >&2; exit 1; }
 
 TASK=""
 MODEL=""
@@ -62,6 +72,10 @@ SFT_DATA_SUFFIX="hintmix"
 THINK_BUDGET=""
 RUN_ID_SFT=""
 RUN_ID_RL=""
+HINT_REF_RUN_ID=""
+HINT_REF_TOKENS=2048
+HINT_REF_THRESHOLD=0.5
+EVAL_ALL_CKPTS=0
 for arg in "$@"; do
   if [[ "${arg}" != *=* ]]; then
     echo "Expected KEY=VALUE, got: ${arg}" >&2
@@ -87,6 +101,10 @@ for arg in "$@"; do
     THINK_BUDGET) THINK_BUDGET="${value}" ;;
     RUN_ID_SFT) RUN_ID_SFT="${value}" ;;
     RUN_ID_RL) RUN_ID_RL="${value}" ;;
+    HINT_REF_RUN_ID) HINT_REF_RUN_ID="${value}" ;;
+    HINT_REF_TOKENS) HINT_REF_TOKENS="${value}" ;;
+    HINT_REF_THRESHOLD) HINT_REF_THRESHOLD="${value}" ;;
+    EVAL_ALL_CKPTS) EVAL_ALL_CKPTS="${value}" ;;
     *) echo "Unknown option: ${arg}" >&2; usage ;;
   esac
 done
@@ -146,12 +164,15 @@ TODAY="$(date +%m_%d)"
 RUN_ID_SFT="${RUN_ID_SFT:-${TODAY}-${METHOD}-${MODEL}}"
 RUN_ID_RL="${RUN_ID_RL:-${TODAY}-${METHOD}-${MODEL}_quad-a${ALPHA}_b${BASE}}"
 
-# Unset THINK_BUDGET adds nothing, so train_rl and evaluate keep the method's 2048.
+if wants train_rl && [[ -n "${HINT_REF_RUN_ID}" ]]; then
+  hint_ref_require "${TASK}" "${DATA_NAME}" "${HINT_REF_RUN_ID}" "${HINT_REF_TOKENS}"
+  echo "=== hint targets: $(hint_ref_eval_path "${DATA_NAME}" "${HINT_REF_RUN_ID}" "${HINT_REF_TOKENS}") (threshold ${HINT_REF_THRESHOLD})"
+fi
+
+# Unset THINK_BUDGET preserves the training method's default.
 RL_THINK_ARGS=()
-EVAL_THINK_ARGS=()
 if [[ -n "${THINK_BUDGET}" ]]; then
   RL_THINK_ARGS=(--override "+method.params.think_budget=${THINK_BUDGET}")
-  EVAL_THINK_ARGS=(--max-new-tokens "${THINK_BUDGET}")
 fi
 
 # The SFT data (probe buckets and hinted traces) comes from GEN_MODEL, so its name carries
@@ -223,6 +244,9 @@ if wants train_sft; then
 fi
 
 if wants train_rl; then
+  if [[ -n "${HINT_REF_RUN_ID}" ]]; then
+    hint_ref_train_args "${TASK}" "${METHOD}" "${DATA_NAME}" "${HINT_REF_RUN_ID}" "${HINT_REF_TOKENS}" "${HINT_REF_THRESHOLD}"
+  fi
   python -m pipeline train_rl \
     --task "${TASK}" \
     --method "${METHOD}" \
@@ -238,8 +262,9 @@ if wants train_rl; then
     --override algorithm.norm_adv_by_std_in_grpo=False \
     --override actor_rollout_ref.rollout.val_kwargs.do_sample=True \
                actor_rollout_ref.rollout.val_kwargs.temperature=1 \
-               actor_rollout_ref.rollout.val_kwargs.n=1 \
-    "${RL_THINK_ARGS[@]}"
+               actor_rollout_ref.rollout.val_kwargs.n="${HINT_REF_VAL_N}" \
+    "${RL_THINK_ARGS[@]}" \
+    "${HINT_REF_TRAIN_ARGS[@]}"
                # add actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-mean above to change loss aggregation
 fi
 
@@ -252,6 +277,11 @@ if wants evaluate; then
     --model rl \
     --data-parallel-size "${GPUS}" \
     --async \
-    --num-samples 10 \
-    "${EVAL_THINK_ARGS[@]}"
+    --num-samples 10
+  if [[ "${EVAL_ALL_CKPTS}" == 1 ]]; then
+    EVAL_MODEL="$(method_model_path "${DATA_NAME}" "${METHOD}" rl "${RUN_ID_RL}")"
+    eval_extra_checkpoints "${EVAL_MODEL%/model}" eval_10s \
+      --task "${TASK}" --method "${METHOD}" --run-id "${RUN_ID_RL}" --data-name "${DATA_NAME}" \
+      --data-parallel-size "${GPUS}" --async --num-samples 10
+  fi
 fi

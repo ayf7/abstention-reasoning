@@ -54,7 +54,9 @@ from verl.trainer.ppo.metric_utils import (
     compute_timing_metrics,
     compute_validation_hint_metrics,
     hint_metrics_reward_info,
+    hint_target_metrics,
     process_validation_metrics,
+    update_pareto_front,
 )
 from verl.trainer.ppo.reward import compute_reward, compute_reward_async
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path, should_save_ckpt_esi
@@ -695,6 +697,8 @@ class RayPPOTrainer:
             and hint_metrics_source == "prompt"
         )
         policy_records = []
+        hint_target_records = defaultdict(list)
+        self.hint_target_summary = None
         self.success_policy_frontier = None
         expected_policy_levels = None
         if report_policy and hasattr(getattr(self, "val_dataset", None), "data_files"):
@@ -810,6 +814,9 @@ class RayPPOTrainer:
                         report.batch["success_report_min_probability"].tolist(),
                     ))
 
+            if "ref_optimal_k" in test_batch.non_tensor_batch:
+                self._collect_hint_target_records(hint_target_records, test_batch, result.get("reward_extra_info", {}))
+
             reward_extra_infos_dict["reward"].extend(scores)
             print(f"len reward_extra_infos_dict['reward']: {len(reward_extra_infos_dict['reward'])}")
             reward_extra_info = hint_metrics_reward_info(
@@ -869,6 +876,9 @@ class RayPPOTrainer:
                 policy_records, self.config.actor_rollout_ref.rollout.val_kwargs.n, expected_policy_levels
             )
             metric_dict.update(policy_metrics)
+        if hint_target_records:
+            target_metrics, self.hint_target_summary = hint_target_metrics(**hint_target_records)
+            metric_dict.update(target_metrics)
         for data_source, var2metric2val in data_src2var2metric2val.items():
             core_var = "acc" if "acc" in var2metric2val else "reward"
             for var_name, metric2val in var2metric2val.items():
@@ -892,6 +902,26 @@ class RayPPOTrainer:
             metric_dict["val-aux/num_turns/mean"] = sample_turns.mean()
 
         return metric_dict
+
+    @staticmethod
+    def _collect_hint_target_records(records: dict, batch: DataProto, reward_extra_info: dict):
+        """Gather per-rollout fields for hint_target_metrics from an annotated validation batch."""
+        fields = batch.non_tensor_batch
+        n = len(batch)
+        if "ref_problem_id" not in fields:
+            raise KeyError("Validation prompts have ref_optimal_k but no ref_problem_id; re-run annotate_val")
+        needed = ["correct"] + (["abstained"] if "hint_level" in fields else ["num_hints"])
+        for key in needed:
+            if len(reward_extra_info.get(key, [])) != n:
+                raise KeyError(f"Hint target metrics need reward_extra_info['{key}'] for every rollout")
+        records["problem_ids"].extend(int(x) for x in fields["ref_problem_id"])
+        records["target_k"].extend(int(x) for x in fields["ref_optimal_k"])
+        records["correct"].extend(bool(x) for x in reward_extra_info["correct"])
+        if "hint_level" in fields:
+            records["hint_level"].extend(int(x) for x in fields["hint_level"])
+            records["abstained"].extend(float(x) for x in reward_extra_info["abstained"])
+        else:
+            records["num_hints"].extend(int(x) for x in reward_extra_info["num_hints"])
 
     def init_workers(self):
         """Initialize distributed training workers using Ray backend.
@@ -1038,13 +1068,51 @@ class RayPPOTrainer:
         legacy = root / "best_checkpoint.json"
         return {"best": json.loads(legacy.read_text())} if legacy.exists() else {}
 
+    def _hint_pareto_path(self) -> Path:
+        return Path(self.config.trainer.default_local_dir) / "hint_pareto.json"
+
+    def _load_hint_pareto(self) -> dict:
+        path = self._hint_pareto_path()
+        return json.loads(path.read_text()) if path.exists() else {"front": [], "history": []}
+
+    def _write_json(self, path: Path, value):
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(value, indent=1))
+        temporary.replace(path)
+
+    def _record_hint_pareto_floor(self, state: dict) -> bool:
+        """Remember the first validation's hint-target accuracy (normally the initial model)."""
+        summary = getattr(self, "hint_target_summary", None)
+        if summary is None or "floor_acc" in state:
+            return False
+        state["floor_acc"], state["floor_step"] = summary["acc"], self.global_steps
+        print(f"save_hint_pareto: accuracy floor {summary['acc']:.4f} from step {self.global_steps}")
+        return True
+
+    def _strip_optimizer_states(self, keep_full: int):
+        """Drop optimizer/extra state from kept checkpoints except keep_full (the resumable one)."""
+        root = Path(self.config.trainer.default_local_dir).resolve()
+        for checkpoint in root.glob("global_step_*"):
+            match = re.fullmatch(r"global_step_(\d+)", checkpoint.name)
+            if not match or int(match.group(1)) == keep_full or checkpoint.is_symlink():
+                continue
+            for role in ("actor", "critic"):
+                for pattern in ("optim_world_size_*", "extra_state_world_size_*"):
+                    for path in (checkpoint / role).glob(pattern):
+                        path.unlink()
+                        print(f"save_hint_pareto: removed {path.relative_to(root)}")
+
     def _prune_best_checkpoints(self):
         """Keep every metric winner and the latest resumable checkpoint."""
-        if not self.config.trainer.get("save_hint_bests", False):
+        hint_bests = self.config.trainer.get("save_hint_bests", False)
+        hint_pareto = self.config.trainer.get("save_hint_pareto", False)
+        if not (hint_bests or hint_pareto):
             return
         root = Path(self.config.trainer.default_local_dir).resolve()
         records = self._load_best_checkpoint_records()
         keep = {int(record["step"]) for record in records.values()}
+        if hint_pareto:
+            keep.update(int(member["step"]) for member in self._load_hint_pareto()["front"])
         keep.add(self.global_steps)
         for step in keep:
             if not (root / f"global_step_{step}" / "actor").is_dir():
@@ -1053,7 +1121,9 @@ class RayPPOTrainer:
             match = re.fullmatch(r"global_step_(\d+)", checkpoint.name)
             if match and int(match.group(1)) not in keep and checkpoint.is_dir() and not checkpoint.is_symlink():
                 shutil.rmtree(checkpoint)
-                print(f"save_hint_bests: removed superseded checkpoint {checkpoint.name}")
+                print(f"{'save_hint_bests' if hint_bests else 'save_hint_pareto'}: removed superseded checkpoint {checkpoint.name}")
+        if hint_pareto:
+            self._strip_optimizer_states(keep_full=self.global_steps)
 
     def _maybe_save_best_checkpoint(self, val_metrics: dict):
         """Save once when any selected validation metric strictly improves."""
@@ -1077,6 +1147,25 @@ class RayPPOTrainer:
             candidates["best_combined"] = (f"mean({key}, {hint_key})", (score + hint_score) / 2)
 
         records = self._load_best_checkpoint_records()
+        pareto = None
+        pareto_changed = pareto_added = False
+        if self.config.trainer.get("save_hint_pareto", False):
+            summary = getattr(self, "hint_target_summary", None)
+            if summary is None:
+                raise KeyError("save_hint_pareto requires validation prompts annotated with ref_* hint targets")
+            for name in ("acc", "distance"):
+                if not math.isfinite(summary[name]):
+                    raise ValueError(f"Cannot select checkpoint using non-finite hint target {name}={summary[name]}")
+            pareto = self._load_hint_pareto()
+            pareto_changed = self._record_hint_pareto_floor(pareto)
+            point = {"step": self.global_steps, **summary}
+            if not any(int(entry["step"]) == self.global_steps for entry in pareto["history"]):
+                pareto["history"].append(point)
+                pareto_changed = True
+                pareto["front"], pareto_added = update_pareto_front(pareto["front"], point)
+            print(f"save_hint_pareto: step {self.global_steps} acc={summary['acc']:.4f} "
+                  f"distance={summary['distance']:.4f} -> {'added to' if pareto_added else 'dominated by'} front "
+                  f"{[member['step'] for member in pareto['front']]}")
         improvements = {}
         for label, (metric, value) in candidates.items():
             if not math.isfinite(value):
@@ -1088,20 +1177,25 @@ class RayPPOTrainer:
                 improvements[label] = {"step": self.global_steps, "metric": metric, "score": value}
             else:
                 print(f"save_best: {label} did not improve at step {self.global_steps}")
-        if not improvements:
+        if not improvements and not pareto_added:
+            if pareto_changed:
+                self._write_json(self._hint_pareto_path(), pareto)
             return
 
         self._save_checkpoint()
-        records.update(improvements)
         root = Path(self.config.trainer.default_local_dir)
-        outputs = {}
-        if self.config.trainer.get("save_hint_bests", False):
-            outputs[root / "best_checkpoints.json"] = records
-        outputs[root / "best_checkpoint.json"] = records["best"]
-        for path, record in outputs.items():
-            temporary = path.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(record))
-            temporary.replace(path)
+        if pareto is not None:
+            self._write_json(self._hint_pareto_path(), pareto)
+        if improvements:
+            records.update(improvements)
+            outputs = {}
+            if self.config.trainer.get("save_hint_bests", False):
+                outputs[root / "best_checkpoints.json"] = records
+            outputs[root / "best_checkpoint.json"] = records["best"]
+            for path, record in outputs.items():
+                temporary = path.with_suffix(".json.tmp")
+                temporary.write_text(json.dumps(record))
+                temporary.replace(path)
         self._prune_best_checkpoints()
         for label, record in improvements.items():
             print(f"save_best: new {label} {record['metric']}={record['score']:.4f} at step {self.global_steps}")
@@ -1138,7 +1232,7 @@ class RayPPOTrainer:
         max_critic_ckpt_to_keep = (
             self.config.trainer.get("max_critic_ckpt_to_keep", None) if not remove_previous_ckpt_in_save else 1
         )
-        if self.config.trainer.get("save_hint_bests", False):
+        if self.config.trainer.get("save_hint_bests", False) or self.config.trainer.get("save_hint_pareto", False):
             # Worker-side recency pruning cannot protect older metric winners.
             max_actor_ckpt_to_keep = max_critic_ckpt_to_keep = None
 
@@ -1288,6 +1382,11 @@ class RayPPOTrainer:
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
+            if self.config.trainer.get("save_hint_pareto", False):
+                pareto = self._load_hint_pareto()
+                if self._record_hint_pareto_floor(pareto):
+                    Path(self.config.trainer.default_local_dir).mkdir(parents=True, exist_ok=True)
+                    self._write_json(self._hint_pareto_path(), pareto)
             logger.log(
                 data=val_metrics, step=self.global_steps,
                 success_policy_frontier=getattr(self, "success_policy_frontier", None),

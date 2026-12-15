@@ -731,7 +731,7 @@ def generate(
         method = Method.load(method_name, task_name)
         method.set_compose_k(compose_k)
     elif compose_k is not None:
-        raise ValueError("--compose-k requires a composed --method (e.g. baseline_composed)")
+        raise ValueError("--compose-k requires a composed --method (e.g. no_hint_reference_composed)")
     task = _wrap_composed_task(task, method, task_name)
 
     # Resolve multi_turn from method config (CLI overrides if explicitly set)
@@ -1582,6 +1582,76 @@ def resolve_eval_output_path(
     return method.models_dir(models_name) / "_stock" / slug / "evals" / f"{split}{suffix}.json"
 
 
+def _eval_response_budget(model_name: str, explicit: int | None, *, is_rl: bool = False) -> int:
+    """Resolve generated-token limits from the selected run, not today's method YAML."""
+    def positive(value, name):
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{name} must be a positive integer, got {value!r}")
+        return value
+
+    if explicit is not None:
+        return positive(explicit, "--max-new-tokens")
+
+    model_path = Path(model_name).expanduser()
+    candidates = [
+        model_path / "checkpoints" / ".hydra" / "config.yaml",
+        model_path.parent / "checkpoints" / ".hydra" / "config.yaml",
+    ]
+    candidates.extend(
+        parent / ".hydra" / "config.yaml"
+        for parent in model_path.parents if parent.name == "checkpoints"
+    )
+    # Checkpoints nested deeper in a run, e.g. <run>/hint_pareto/global_step_N.
+    candidates.extend(
+        parent / "checkpoints" / ".hydra" / "config.yaml"
+        for parent in model_path.parents if parent.parent.name.endswith(("_rl", "_sft"))
+    )
+    config_path = next((p for p in candidates if p.is_file()), None)
+    if config_path is None:
+        if is_rl or any(part.endswith("_rl") for part in model_path.parts):
+            raise ValueError(
+                f"No saved RL training config found for {model_name}. "
+                "Restore checkpoints/.hydra/config.yaml or set --max-new-tokens explicitly."
+            )
+        return 2048  # Stock and SFT models have no RL response budget to inherit.
+
+    import yaml
+
+    from pipeline.core.method_names import canonical_rl_method_name
+    from pipeline.core.rl_methods import rl_method_params
+
+    try:
+        saved = yaml.safe_load(config_path.read_text())
+        data = saved.get("data") or {}
+        rollout = (saved.get("actor_rollout_ref") or {}).get("rollout") or {}
+        method = saved.get("method") or {}
+        response = data.get("max_response_length")
+        think = rollout.get("think_budget")
+        if method.get("name"):
+            # Hydra saves before registry.apply(), which fills defaults and writes
+            # method parameters over data/rollout settings.
+            name = canonical_rl_method_name(method["name"], warn=False)
+            params = {**rl_method_params(name), **(method.get("params") or {})}
+            response = params.get("max_response_length", response)
+            think = params.get("think_budget", think)
+            if name == "sys_2_continue":
+                k = max(1, rollout.get("subpart_requests") or 0, rollout.get("composed_k") or 0)
+                think = positive(think, "think_budget") * positive(k, "composed K")
+                if response is None:
+                    response = (params["think_budget"] + params["hint_budget"]) * k
+        response = positive(response, "max_response_length")
+        budget = response if think is None else positive(think, "think_budget")
+        if budget > response:
+            raise ValueError(f"think_budget {budget} exceeds max_response_length {response}")
+    except (AttributeError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise ValueError(
+            f"Cannot resolve evaluation response budget from {config_path}: {exc}. "
+            "Set --max-new-tokens explicitly if appropriate."
+        ) from exc
+    print(f"Evaluation response budget: {budget} tokens (training config: {config_path})")
+    return budget
+
+
 def evaluate(
     task_name: str,
     model_name: str,
@@ -1591,7 +1661,7 @@ def evaluate(
     prompts_path: Path | None = None,
     output_path: Path | None = None,
     batch_size: int = 16,
-    max_new_tokens: int = 2048,
+    max_new_tokens: int | None = None,
     temperature: float = 1.0,
     top_p: float = 1.0,
     num_samples: int = 1,
@@ -1619,6 +1689,9 @@ def evaluate(
         run_id: Run identifier for model resolution (used when model_name="sft" or "rl")
         prompts_path: Path to eval prompts (default: data/{data_name}/problems_with_format/{split}__{method}.json)
         output_path: Where to save results (default: models/{models_name}/{method}_{sft,rl}/{run_id}/evals/{split}.json)
+        max_new_tokens: Explicit response budget; otherwise inherit the saved RL
+            training budget (model-generated tokens, excluding injected hints).
+            Stock/SFT models without an RL config retain the 2048-token default.
         multi_turn: Enable multi-turn generation with hint injection. If None, uses method config.
         use_async: Use async generation for optimal throughput.
         no_hints: Counterfactual eval -- ban the hint request so the model must
@@ -1648,7 +1721,7 @@ def evaluate(
         method = Method.load(method_name, task_name)
         method.set_compose_k(compose_k)
     elif compose_k is not None:
-        raise ValueError("--compose-k requires a composed --method (e.g. baseline_composed)")
+        raise ValueError("--compose-k requires a composed --method (e.g. no_hint_reference_composed)")
     task = _wrap_composed_task(task, method, task_name)
     if no_abstain and _abstain_stop(method):
         raise ValueError(f"--no-abstain only bans <abstain>; {method.name} abstains with {method.abstain_tag}")
@@ -1664,6 +1737,9 @@ def evaluate(
             actual_model_name = str(method.sft_model_path(models_name, run_id))
         elif model_name == "rl":
             actual_model_name = str(method.rl_model_path(models_name, run_id))
+
+    max_new_tokens = _eval_response_budget(actual_model_name, max_new_tokens, is_rl=model_name == "rl")
+    checkpoint_options["max_new_tokens"] = max_new_tokens
 
     # Default prompts path
     if prompts_path is None:

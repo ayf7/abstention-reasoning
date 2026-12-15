@@ -169,6 +169,116 @@ def compute_validation_hint_metrics(
     return metrics
 
 
+HINT_TARGET_PREFIX = "val/hint_target"
+
+
+def _hint_histogram(values, size: int) -> np.ndarray:
+    return np.bincount(np.asarray(values, dtype=np.int64), minlength=size)[:size] / len(values)
+
+
+def hint_target_metrics(problem_ids, target_k, correct, num_hints=None, hint_level=None, abstained=None):
+    """Compare validation hint use with per-problem reference targets (`ref_optimal_k`).
+
+    Fixed-hint-level prompts (hint_level given) are chained per problem and sample as at test time:
+    the j-th sample of a problem starts at level 0 and moves to the next level only on a valid
+    abstention; its hint count is the level it stops at (abstaining at the last level counts as
+    incorrect). Interactive prompts use each rollout's num_hints directly.
+
+    Returns (metrics, summary) where summary holds acc, distance (Wasserstein-1 between the model's
+    hint-count histogram over all samples and the target histogram over problems, in hints) and
+    mean_hints.
+    """
+    problem_ids = np.asarray(problem_ids, dtype=np.int64)
+    target_k = np.asarray(target_k, dtype=np.int64)
+    correct = np.asarray(correct, dtype=bool)
+    if not (problem_ids.shape == target_k.shape == correct.shape) or problem_ids.ndim != 1 or len(problem_ids) == 0:
+        raise ValueError("hint target records must be non-empty one-dimensional arrays of equal length")
+    targets = {}
+    for problem, k in zip(problem_ids.tolist(), target_k.tolist()):
+        if targets.setdefault(problem, k) != k:
+            raise ValueError(f"Problem {problem} has conflicting ref_optimal_k values")
+
+    final_hints, final_correct, final_problem = [], [], []
+    if hint_level is None:
+        if num_hints is None:
+            raise ValueError("num_hints is required without hint_level")
+        final_hints = np.asarray(num_hints, dtype=np.int64).tolist()
+        if len(final_hints) != len(problem_ids):
+            raise ValueError("num_hints must match the number of records")
+        final_correct = correct.tolist()
+        final_problem = problem_ids.tolist()
+    else:
+        if abstained is None:
+            raise ValueError("abstained is required to chain fixed hint levels")
+        levels = np.asarray(hint_level, dtype=np.int64)
+        abstained = np.asarray(abstained, dtype=float) > 0.5
+        if not (levels.shape == abstained.shape == problem_ids.shape):
+            raise ValueError("hint_level and abstained must match the number of records")
+        cells = defaultdict(list)
+        for problem, level, ok, abstain in zip(problem_ids.tolist(), levels.tolist(), correct.tolist(),
+                                               abstained.tolist()):
+            cells[(problem, level)].append((ok, abstain))
+        problem_levels = defaultdict(set)
+        for problem, level in cells:
+            problem_levels[problem].add(level)
+        for problem in sorted(problem_levels):
+            present = sorted(problem_levels[problem])
+            if present != list(range(len(present))):
+                raise ValueError(f"Problem {problem} hint levels {present} are not contiguous from 0")
+            n_samples = {len(cells[(problem, level)]) for level in present}
+            if len(n_samples) != 1:
+                raise ValueError(f"Problem {problem} has unequal samples per hint level: {sorted(n_samples)}")
+            for sample in range(n_samples.pop()):
+                for level in present:
+                    ok, abstain = cells[(problem, level)][sample]
+                    if not abstain or level == present[-1]:
+                        final_hints.append(level)
+                        final_correct.append(bool(ok) and not abstain)
+                        final_problem.append(problem)
+                        break
+
+    hints = np.asarray(final_hints, dtype=np.int64)
+    if hints.min() < 0:
+        raise ValueError("Hint counts must be non-negative")
+    hit = np.asarray(final_correct, dtype=bool)
+    sample_target = np.asarray([targets[p] for p in final_problem], dtype=np.int64)
+    target_values = np.asarray(list(targets.values()), dtype=np.int64)
+    size = int(max(hints.max(), target_values.max())) + 1
+    model_hist, target_hist = _hint_histogram(hints, size), _hint_histogram(target_values, size)
+    distance = float(np.abs(np.cumsum(model_hist) - np.cumsum(target_hist)).sum())
+    summary = {"acc": float(hit.mean()), "distance": distance, "mean_hints": float(hints.mean())}
+    prefix = HINT_TARGET_PREFIX
+    metrics = {
+        f"{prefix}/acc": summary["acc"],
+        f"{prefix}/distance": distance,
+        f"{prefix}/mean_hints": summary["mean_hints"],
+        f"{prefix}/target_mean_hints": float(target_values.mean()),
+        f"{prefix}/over_rate": float((hints > sample_target).mean()),
+        f"{prefix}/under_rate": float((hints < sample_target).mean()),
+        f"{prefix}/exact_rate": float((hints == sample_target).mean()),
+        f"{prefix}/num_samples": len(hints),
+    }
+    for k in range(size):
+        metrics[f"{prefix}/pct_{k}"] = float(model_hist[k])
+        metrics[f"{prefix}/target_pct_{k}"] = float(target_hist[k])
+    return metrics, summary
+
+
+def dominates(a: Dict[str, float], b: Dict[str, float]) -> bool:
+    """True when a is at least as good as b on both criteria (higher acc, lower distance)."""
+    return a["acc"] >= b["acc"] and a["distance"] <= b["distance"]
+
+
+def update_pareto_front(front: List[Dict[str, Any]], point: Dict[str, Any]):
+    """Add point unless an existing member dominates it; drop members it dominates.
+
+    Returns (new_front, added). Ties keep the earlier member."""
+    if any(dominates(member, point) for member in front):
+        return list(front), False
+    kept = [member for member in front if not dominates(point, member)]
+    return sorted(kept + [point], key=lambda member: member["step"]), True
+
+
 def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> Dict[str, Any]:
     """
     Computes various metrics from a batch of data for PPO training.

@@ -19,6 +19,8 @@ Commands:
     evaluate                    Evaluate model and compute metrics
     evaluate_runtime            Benchmark correct LeetCode answers against gold
     chain                       Chain fixed-hint evaluations into interactions
+    annotate_val                Add reference hint targets to a method's rl_val prompts
+    select_hint_acc             Re-pick best_hint_acc/ from a run's hint Pareto front
 
 Examples:
     # List available tasks and methods
@@ -391,6 +393,37 @@ def cmd_chain(args):
     )
 
 
+def cmd_annotate_val(args):
+    """Add reference hint targets to a method's rl_val prompts."""
+    commands.annotate_val(
+        task_name=args.task,
+        method_name=args.method,
+        ref_run_id=args.ref_run_id,
+        data_name=args.data_name,
+        models_name=args.models_name,
+        threshold=args.threshold,
+        ref_num_samples=args.ref_num_samples,
+        ref_max_new_tokens=args.ref_max_new_tokens,
+        ref_eval_path=Path(args.ref_eval) if args.ref_eval else None,
+        prompts_path=Path(args.prompts) if args.prompts else None,
+        output_path=Path(args.output) if args.output else None,
+        force=args.force,
+    )
+
+
+def cmd_select_hint_acc(args):
+    """Re-pick best_hint_acc/ from a finished run's hint Pareto front."""
+    commands.select_hint_acc_run(
+        task_name=args.task,
+        method_name=args.method,
+        run_id=args.run_id,
+        data_name=args.data_name,
+        models_name=args.models_name,
+        eps=args.eps,
+        lam=args.lam,
+    )
+
+
 def cmd_evaluate_runtime(args):
     """Compare correct LeetCode answers with gold on runtime tests."""
     commands.evaluate_runtime(
@@ -556,6 +589,9 @@ def cmd_train_rl(args):
         save_best=args.save_best,
         best_metric=args.best_metric,
         save_hint_bests=args.save_hint_bests,
+        save_hint_pareto=args.save_hint_pareto,
+        hint_pareto_eps=args.hint_pareto_eps,
+        hint_pareto_lambda=args.hint_pareto_lambda,
         success_loss_weight=args.success_loss_weight,
         success_interval=args.success_interval,
         success_update_backbone=args.success_update_backbone,
@@ -637,7 +673,7 @@ def main():
         help="hint_reference/method_a: every hint level on every split, written as "
              "{split}__{method}__all_levels (teacher prompts for scripts/build_abstain_sft.py)")
     p.add_argument("--compose-k", type=int, default=None,
-        help="Composed methods (baseline_composed): problems per datapoint. Selects the "
+        help="Composed methods (no_hint_reference_composed): problems per datapoint. Selects the "
              "{split}__{method}__k{K} artifacts.")
     p.add_argument("--data-name", help="Data directory name under data/ (default: task name)")
     p.set_defaults(func=cmd_create_prompts)
@@ -646,8 +682,8 @@ def main():
     p = subparsers.add_parser("stitch_composed_sft",
         help="Composed SFT data stitched from correct single-problem generations")
     p.add_argument("--task", required=True, help="Task name (math or countdown)")
-    p.add_argument("--method", default="baseline_composed",
-        help="Composed method without subpart requests (default: baseline_composed)")
+    p.add_argument("--method", default="no_hint_reference_composed",
+        help="Composed method without subpart requests (default: no_hint_reference_composed)")
     p.add_argument("--compose-k", type=int, required=True, help="Problems per datapoint")
     p.add_argument("--split", required=True, help="Partition the source generations came from (e.g. sft_train)")
     p.add_argument("--source", required=True,
@@ -720,7 +756,7 @@ def main():
     p.add_argument("--solver-seed", type=int, default=42, help="Only used with --run-solver.")
     p.add_argument("--compose-k", type=int, default=None,
                    help="Composed predictors (method_a_composed / method_c_composed): problems per datapoint "
-                        "of the composed solver (e.g. --solver-method method_ac_composed).")
+                        "of the composed solver (e.g. --solver-method hint_reference_composed).")
     p.set_defaults(func=cmd_create_verification_data)
 
     # create_ood_prompts
@@ -837,7 +873,7 @@ def main():
         help="Cap on --target-correct-rate resampling rounds (default 5).")
     p.add_argument("--data-name", help="Data directory name under data/ (default: task name)")
     p.add_argument("--compose-k", type=int, default=None,
-        help="Composed methods (baseline_composed): problems per datapoint. Selects the "
+        help="Composed methods (no_hint_reference_composed): problems per datapoint. Selects the "
              "{split}__{method}__k{K} artifacts.")
     p.add_argument("--models-name", help="Models directory name under models/ (default: data-name)")
     p.add_argument("--checkpoint-every", type=int, default=100,
@@ -884,7 +920,8 @@ def main():
     p.add_argument("--prompts", help="Path to eval prompts (default: data/{data_name}/problems_with_format/{split}__{method}.json)")
     p.add_argument("--output", help="Output path (default: models/{models_name}/{method}_{sft,rl}/{run_id}/evals/{split}.json)")
     p.add_argument("--batch-size", type=int, default=16, help="Batch size")
-    p.add_argument("--max-new-tokens", type=int, default=2048, help="Max new tokens")
+    p.add_argument("--max-new-tokens", type=int, default=None,
+        help="Override the saved RL training response budget (stock/SFT default: 2048)")
     p.add_argument("--temperature", type=float, default=1.0, help="Temperature")
     p.add_argument("--top-p", type=float, default=1.0, help="Top-p")
     p.add_argument("--num-samples", type=int, default=1, help="Samples per problem (default: 1)")
@@ -904,7 +941,7 @@ def main():
                         "(results get a _noabstain suffix)")
     p.add_argument("--data-name", help="Data directory name under data/ (default: task name)")
     p.add_argument("--compose-k", type=int, default=None,
-        help="Composed methods (baseline_composed): problems per datapoint. Selects the "
+        help="Composed methods (no_hint_reference_composed): problems per datapoint. Selects the "
              "{split}__{method}__k{K} artifacts.")
     p.add_argument("--models-name", help="Models directory name under models/ (default: data-name)")
     p.add_argument("--checkpoint-every", type=int, default=100,
@@ -918,6 +955,39 @@ def main():
     p.add_argument("--output", help="Output path (default: {results_stem}_chained.json)")
     p.add_argument("--max-hints", type=int, help="Maximum hint level (default: all available levels)")
     p.set_defaults(func=cmd_chain)
+
+    p = subparsers.add_parser(
+        "annotate_val",
+        help="Write rl_val__<method>__ref-<run>.parquet with hint targets from a hint_reference rl_val eval",
+    )
+    p.add_argument("--task", required=True, help="Task name")
+    p.add_argument("--method", required=True, help="Method whose rl_val prompts are annotated")
+    p.add_argument("--ref-run-id", required=True, help="hint_reference RL run folder evaluated on rl_val")
+    p.add_argument("--data-name", help="Data namespace (default: task name)")
+    p.add_argument("--models-name", help="Models namespace (default: data name)")
+    p.add_argument("--threshold", type=float, default=0.5,
+                   help="Optimal k is the smallest hint level with reference P(correct) > threshold (default: 0.5)")
+    p.add_argument("--ref-num-samples", type=int, default=10, help="Samples per prompt in the reference eval (default: 10)")
+    p.add_argument("--ref-max-new-tokens", type=int, default=2048,
+                   help="Response budget of the reference eval; non-2048 reads rl_val_<N>s_t<tokens>.json (default: 2048)")
+    p.add_argument("--ref-eval", help="Reference eval JSON (default: derived from --ref-run-id and the options above)")
+    p.add_argument("--prompts", help="Base prompts (default: data/{data_name}/problems_with_format/rl_val__{method}.parquet)")
+    p.add_argument("--output", help="Output parquet (default: rl_val__{method}__ref-{run}[-t{tokens}][-th{threshold}].parquet)")
+    p.add_argument("--force", action="store_true", help="Rewrite even if the output is up to date")
+    p.set_defaults(func=cmd_annotate_val)
+
+    p = subparsers.add_parser(
+        "select_hint_acc",
+        help="Point best_hint_acc/ at the hint Pareto member maximising acc - lam * max(0, distance - eps)",
+    )
+    p.add_argument("--task", required=True, help="Task name")
+    p.add_argument("--method", required=True, help="Method of the RL run")
+    p.add_argument("--run-id", required=True, help="RL run folder trained with --save-hint-pareto")
+    p.add_argument("--data-name", help="Data namespace (default: task name)")
+    p.add_argument("--models-name", help="Models namespace (default: data name)")
+    p.add_argument("--eps", type=float, default=0.1, help="Hint distance tolerated without penalty, in hints per problem (default: 0.1)")
+    p.add_argument("--lam", type=float, default=1.0, help="Accuracy given up per hint of distance beyond eps (default: 1.0)")
+    p.set_defaults(func=cmd_select_hint_acc)
 
     p = subparsers.add_parser(
         "evaluate_runtime",
@@ -1109,6 +1179,16 @@ def main():
         help="Also retain best_hint_0/ and best_combined/ using zero-hint validation accuracy "
         "and its equal-weight average with --best-metric; retain all winners plus the latest checkpoint",
     )
+    p.add_argument(
+        "--save-hint-pareto",
+        action="store_true",
+        help="Also keep the Pareto front of validation accuracy vs. distance from the reference hint "
+        "distribution (needs --val-prompts from annotate_val); writes hint_pareto/ and best_hint_acc/",
+    )
+    p.add_argument("--hint-pareto-eps", type=float, default=None,
+                   help="With --save-hint-pareto: hint distance tolerated when picking best_hint_acc/ (default: 0.1)")
+    p.add_argument("--hint-pareto-lambda", type=float, default=None,
+                   help="With --save-hint-pareto: accuracy given up per hint of excess distance (default: 1.0)")
     p.add_argument(
         "--max-ckpt-to-keep",
         type=int,

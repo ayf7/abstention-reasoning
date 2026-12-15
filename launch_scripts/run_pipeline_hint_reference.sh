@@ -24,12 +24,11 @@
 #                            independent of RUN_ID_SFT).
 # For train_rl alone, pass RUN_ID_SFT unless the SFT run is from today; for evaluate
 # alone, pass RUN_ID_RL with the existing RL folder name.
-# Runs from before the rename are read from models/<data_name>/method_ac_{sft,rl}/.
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 
-usage() { sed -n '2,27p' "$0" >&2; exit 1; }
+usage() { sed -n '2,25p' "$0" >&2; exit 1; }
 
 TASK=""
 MODEL=""

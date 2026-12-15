@@ -243,3 +243,69 @@ class TrainingReliabilityTests(unittest.TestCase):
                 self.assertEqual(
                     worker.update_actor.call_count, int(mode == "last_step")
                 )
+
+
+class HintParetoTrainRlTests(unittest.TestCase):
+    def run_train_rl(self, root, prompts, run, **kwargs):
+        return train_rl(
+            "countdown", method_name="sys_2_rollback", run_id="test", base_model="Qwen/Qwen3-4B",
+            train_prompts_path=prompts, val_prompts_path=prompts, output_path=root / "run",
+            n_gpus_per_node=1, wandb=False, save_best=True, cleanup_checkpoints=False, **kwargs)
+
+    def test_flags_require_annotated_validation_and_save_best(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompts = root / "prompts.parquet"
+            pq.write_table(pa.table({"index": [0]}), prompts)
+            with self.assertRaisesRegex(ValueError, "ref_optimal_k"):
+                self.run_train_rl(root, prompts, None, save_hint_pareto=True)
+            with self.assertRaisesRegex(ValueError, "requires --save-best"):
+                train_rl("countdown", method_name="sys_2_rollback", run_id="test", base_model="m",
+                         train_prompts_path=prompts, output_path=root / "run", save_best=False,
+                         save_hint_pareto=True)
+            with self.assertRaisesRegex(ValueError, "require --save-hint-pareto"):
+                self.run_train_rl(root, prompts, None, hint_pareto_eps=0.2)
+
+    def test_converts_front_and_links_best_hint_acc(self):
+        import json
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompts = root / "prompts.parquet"
+            pq.write_table(pa.table({"ref_problem_id": [0], "ref_optimal_k": [0]}), prompts)
+            checkpoints = root / "run" / "checkpoints"
+
+            def fake_training(cmd, **_):
+                self.assertIn("+trainer.save_hint_pareto=True", cmd)
+                for step in (50, 75, 100):
+                    (checkpoints / f"global_step_{step}" / "actor").mkdir(parents=True)
+                (checkpoints / "best_checkpoint.json").write_text(json.dumps({"step": 50}))
+                front = [{"step": 50, "acc": .6, "distance": .5, "mean_hints": 1.0},
+                         {"step": 75, "acc": .55, "distance": .2, "mean_hints": 1.0}]
+                (checkpoints / "hint_pareto.json").write_text(
+                    json.dumps({"front": front, "history": front, "floor_acc": .5, "floor_step": 0}))
+                return SimpleNamespace(returncode=0)
+
+            def fake_convert(actor, output_path):
+                Path(output_path).mkdir(parents=True)
+                return output_path
+
+            with (
+                patch("subprocess.run", side_effect=fake_training),
+                patch("pipeline.commands.training.convert_checkpoint", side_effect=fake_convert) as convert,
+            ):
+                self.run_train_rl(root, prompts, None, save_hint_pareto=True)
+            run = root / "run"
+            self.assertEqual(convert.call_count, 3)  # best (=step 50), step 75, last
+            self.assertEqual((run / "hint_pareto/global_step_50").readlink(), Path("../best"))
+            self.assertTrue((run / "hint_pareto/global_step_75").is_dir())
+            self.assertEqual((run / "best_hint_acc").readlink(), Path("hint_pareto/global_step_75"))
+            self.assertEqual((run / "model").readlink(), Path("best"))
+            info = json.loads((run / "hint_pareto.json").read_text())
+            self.assertEqual((info["selected"]["step"], info["selected"]["eps"]), (75, 0.1))
