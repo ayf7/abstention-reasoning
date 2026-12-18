@@ -309,3 +309,38 @@ class HintParetoTrainRlTests(unittest.TestCase):
             self.assertEqual((run / "model").readlink(), Path("best"))
             info = json.loads((run / "hint_pareto.json").read_text())
             self.assertEqual((info["selected"]["step"], info["selected"]["eps"]), (75, 0.1))
+
+    def test_cleanup_keeps_hydra_config_for_evaluate(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        from pipeline.commands.inference import _eval_response_budget
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompts = root / "prompts.parquet"
+            pq.write_table(pa.table({"index": [0]}), prompts)
+            checkpoints = root / "run" / "checkpoints"
+
+            def fake_training(cmd, **_):
+                (checkpoints / "global_step_25" / "actor").mkdir(parents=True)
+                (checkpoints / "latest_checkpointed_iteration.txt").write_text("25")
+                (checkpoints / ".hydra").mkdir()
+                (checkpoints / ".hydra" / "config.yaml").write_text(
+                    "data: {max_response_length: 4096}\nactor_rollout_ref: {rollout: {}}\n")
+                return SimpleNamespace(returncode=0)
+
+            def fake_convert(actor, output_path):
+                Path(output_path).mkdir(parents=True)
+                return output_path
+
+            with (
+                patch("subprocess.run", side_effect=fake_training),
+                patch("pipeline.commands.training.convert_checkpoint", side_effect=fake_convert),
+            ):
+                train_rl(
+                    "countdown", method_name="sys_2_rollback", run_id="test", base_model="Qwen/Qwen3-4B",
+                    train_prompts_path=prompts, val_prompts_path=prompts, output_path=root / "run",
+                    n_gpus_per_node=1, wandb=False, save_best=True, cleanup_checkpoints=True)
+            self.assertEqual([p.name for p in checkpoints.iterdir()], [".hydra"])
+            self.assertEqual(_eval_response_budget(str(root / "run" / "model"), None, is_rl=True), 4096)

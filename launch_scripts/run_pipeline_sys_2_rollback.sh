@@ -31,6 +31,7 @@
 #   GEN_MODEL=HF_ID|PATH   SFT teacher (default: Qwen/Qwen3-14B); a local .../<run_id>/model
 #                          checkpoint names the SFT data after <run_id>
 #   GPUS=N                 data-parallel size for generation/evaluation (default: 1)
+#   EVAL_SPLIT=NAME        prompts split evaluate runs on (default: rl_val for leetcode_o3, else eval)
 #   NUM_HINTS=N            hint levels above the no-hint level (default: 5)
 #   HINT_MIX=SPEC          answering (0) and abstaining (1) shares (default: 0:0.7,1:0.3)
 #   RESAMPLE_ROUNDS=N      SFT resampling rounds for answer rows (default: 3)
@@ -49,7 +50,7 @@
 #   HINT_REF_THRESHOLD=X   optimal hint level = smallest k with reference P(correct) > X (default: 0.5)
 #   EVAL_ALL_CKPTS=0|1     evaluate (and chain) also run on every other stored checkpoint
 #                          (hint_pareto/global_step_N, best_hint_acc, last) into
-#                          evals/eval_10s__<label>.json (default: 0)
+#                          evals/<EVAL_SPLIT>_10s__<label>.json (default: 0)
 # Both run IDs default independently to today's date, pinned once at startup.
 # For train_rl alone, pass RUN_ID_SFT unless the SFT run is from today.
 # For evaluate alone, pass RUN_ID_RL with the existing RL folder name.
@@ -73,6 +74,7 @@ INIT_DATA_NAME=""
 PIPELINE="train_rl"
 ABSTAIN_SCORE=0.5
 GPUS=1
+EVAL_SPLIT=""
 GEN_MODEL=""
 CALIBRATE=1
 HINT_REF_RUN_ID=""
@@ -103,6 +105,7 @@ for arg in "$@"; do
     PIPELINE) PIPELINE="${value}" ;;
     ABSTAIN_SCORE) ABSTAIN_SCORE="${value}" ;;
     GPUS) GPUS="${value}" ;;
+    EVAL_SPLIT) EVAL_SPLIT="${value}" ;;
     GEN_MODEL) GEN_MODEL="${value}" ;;
     CALIBRATE) CALIBRATE="${value}" ;;
     HINT_REF_RUN_ID) HINT_REF_RUN_ID="${value}" ;;
@@ -131,6 +134,10 @@ INIT_DATA_NAME="${INIT_DATA_NAME:-${DATA_NAME}}"
 TODAY="$(date +%m_%d)"
 RUN_ID_SFT="${RUN_ID_SFT:-${TODAY}-${METHOD}-${MODEL}}"
 RUN_ID_RL="${RUN_ID_RL:-${TODAY}-${METHOD}-${MODEL}_r${ABSTAIN_SCORE}}"
+# leetcode_o3's eval split is much harder than its training data, so evaluate on held-out rl_val.
+if [[ -z "${EVAL_SPLIT}" ]]; then
+  if [[ "${DATA_NAME}" == leetcode_o3 ]]; then EVAL_SPLIT=rl_val; else EVAL_SPLIT=eval; fi
+fi
 
 STEPS=(create_prompts sft_generate train_sft train_rl evaluate chain)
 IFS=',' read -ra REQUESTED <<< "${PIPELINE}"
@@ -281,6 +288,7 @@ if wants train_rl; then
     --data-name "${DATA_NAME}" --overwrite \
     "${HINT_REF_TRAIN_ARGS[@]}" \
     --reward-kwargs abstain_score="${ABSTAIN_SCORE}" \
+    --override trainer.val_before_train=True \
     --override actor_rollout_ref.rollout.val_kwargs.do_sample=True \
                actor_rollout_ref.rollout.val_kwargs.temperature=1 \
                actor_rollout_ref.rollout.val_kwargs.n="${HINT_REF_VAL_N}"
@@ -290,21 +298,21 @@ if wants evaluate; then
   python -m pipeline evaluate \
     --task "${TASK}" --method "${METHOD}" --run-id "${RUN_ID_RL}" \
     --data-name "${DATA_NAME}" --model rl \
-    --data-parallel-size "${GPUS}" --async --num-samples 10
+    --data-parallel-size "${GPUS}" --async --num-samples 10 --split "${EVAL_SPLIT}"
   if [[ "${EVAL_ALL_CKPTS}" == 1 ]]; then
     EVAL_MODEL="$(method_model_path "${DATA_NAME}" "${METHOD}" rl "${RUN_ID_RL}")"
-    eval_extra_checkpoints "${EVAL_MODEL%/model}" eval_10s \
+    eval_extra_checkpoints "${EVAL_MODEL%/model}" "${EVAL_SPLIT}_10s" \
       --task "${TASK}" --method "${METHOD}" --run-id "${RUN_ID_RL}" --data-name "${DATA_NAME}" \
-      --data-parallel-size "${GPUS}" --async --num-samples 10
+      --data-parallel-size "${GPUS}" --async --num-samples 10 --split "${EVAL_SPLIT}"
   fi
 fi
 
 if wants chain; then
   EVAL_MODEL="$(method_model_path "${DATA_NAME}" "${METHOD}" rl "${RUN_ID_RL}")"
   python -m pipeline chain --task "${TASK}" --method "${METHOD}" \
-    --results "${EVAL_MODEL%/model}/evals/eval_10s.json" --max-hints "${NUM_HINTS}"
+    --results "${EVAL_MODEL%/model}/evals/${EVAL_SPLIT}_10s.json" --max-hints "${NUM_HINTS}"
   if [[ "${EVAL_ALL_CKPTS}" == 1 ]]; then
-    for results in "${EVAL_MODEL%/model}"/evals/eval_10s__*.json; do
+    for results in "${EVAL_MODEL%/model}"/evals/${EVAL_SPLIT}_10s__*.json; do
       if [[ -e "${results}" && "${results}" != *_chained.json ]]; then
         python -m pipeline chain --task "${TASK}" --method "${METHOD}" \
           --results "${results}" --max-hints "${NUM_HINTS}"

@@ -22,6 +22,7 @@
 #   INIT_DATA_NAME=NAME      namespace of the INIT_RUN_ID model (default: DATA_NAME)
 #   GEN_MODEL=HF_ID          model that writes the SFT data (default: Qwen/Qwen3-14B; sql: Qwen/Qwen3-32B)
 #   GPUS=N                   data-parallel size for sft_generate and evaluate (default: 1)
+#   EVAL_SPLIT=NAME          prompts split evaluate runs on (default: rl_val for leetcode_o3, else eval)
 #   ALPHA=X                  hint_penalty_alpha of the quadratic hint penalty (default: 1.5)
 #   BASE=X                   hint_penalty_base, a fixed cost once any hint is used (default: 0.05)
 #   HINT_MIX=SPEC            sft_generate hint mix (default: math_o2 0:0.4,1:0.3,2:0.3;
@@ -45,7 +46,7 @@
 #                            evals/rl_val_10s_t<N>.json (default: 2048)
 #   HINT_REF_THRESHOLD=X     optimal hint level = smallest k with reference P(correct) > X (default: 0.5)
 #   EVAL_ALL_CKPTS=0|1       evaluate also runs on every other stored checkpoint (best_hint_0, best_combined,
-#                            hint_pareto/global_step_N, best_hint_acc, last) into evals/eval_10s__<label>.json (default: 0)
+#                            hint_pareto/global_step_N, best_hint_acc, last) into evals/<EVAL_SPLIT>_10s__<label>.json (default: 0)
 # For train_rl alone, pass RUN_ID_SFT unless the SFT run is from today; for evaluate
 # alone, pass RUN_ID_RL with the existing RL folder name.
 
@@ -64,6 +65,7 @@ INIT_DATA_NAME=""
 PIPELINE="train_rl"
 GEN_MODEL=""
 GPUS=1
+EVAL_SPLIT=""
 ALPHA=1.5
 BASE=0.05
 HINT_MIX=""
@@ -93,6 +95,7 @@ for arg in "$@"; do
     PIPELINE) PIPELINE="${value}" ;;
     GEN_MODEL) GEN_MODEL="${value}" ;;
     GPUS) GPUS="${value}" ;;
+    EVAL_SPLIT) EVAL_SPLIT="${value}" ;;
     ALPHA) ALPHA="${value}" ;;
     BASE) BASE="${value}" ;;
     HINT_MIX) HINT_MIX="${value}" ;;
@@ -163,6 +166,10 @@ fi
 TODAY="$(date +%m_%d)"
 RUN_ID_SFT="${RUN_ID_SFT:-${TODAY}-${METHOD}-${MODEL}}"
 RUN_ID_RL="${RUN_ID_RL:-${TODAY}-${METHOD}-${MODEL}_quad-a${ALPHA}_b${BASE}}"
+# leetcode_o3's eval split is much harder than its training data, so evaluate on held-out rl_val.
+if [[ -z "${EVAL_SPLIT}" ]]; then
+  if [[ "${DATA_NAME}" == leetcode_o3 ]]; then EVAL_SPLIT=rl_val; else EVAL_SPLIT=eval; fi
+fi
 
 if wants train_rl && [[ -n "${HINT_REF_RUN_ID}" ]]; then
   hint_ref_require "${TASK}" "${DATA_NAME}" "${HINT_REF_RUN_ID}" "${HINT_REF_TOKENS}"
@@ -260,6 +267,7 @@ if wants train_rl; then
     --keep-checkpoints \
     --reward-kwargs hint_penalty=0.1 hint_penalty_shape=quadratic hint_penalty_alpha=${ALPHA} hint_penalty_base=${BASE} \
     --override algorithm.norm_adv_by_std_in_grpo=False \
+    --override trainer.val_before_train=True \
     --override actor_rollout_ref.rollout.val_kwargs.do_sample=True \
                actor_rollout_ref.rollout.val_kwargs.temperature=1 \
                actor_rollout_ref.rollout.val_kwargs.n="${HINT_REF_VAL_N}" \
@@ -277,11 +285,12 @@ if wants evaluate; then
     --model rl \
     --data-parallel-size "${GPUS}" \
     --async \
-    --num-samples 10
+    --num-samples 10 \
+    --split "${EVAL_SPLIT}"
   if [[ "${EVAL_ALL_CKPTS}" == 1 ]]; then
     EVAL_MODEL="$(method_model_path "${DATA_NAME}" "${METHOD}" rl "${RUN_ID_RL}")"
-    eval_extra_checkpoints "${EVAL_MODEL%/model}" eval_10s \
+    eval_extra_checkpoints "${EVAL_MODEL%/model}" "${EVAL_SPLIT}_10s" \
       --task "${TASK}" --method "${METHOD}" --run-id "${RUN_ID_RL}" --data-name "${DATA_NAME}" \
-      --data-parallel-size "${GPUS}" --async --num-samples 10
+      --data-parallel-size "${GPUS}" --async --num-samples 10 --split "${EVAL_SPLIT}"
   fi
 fi

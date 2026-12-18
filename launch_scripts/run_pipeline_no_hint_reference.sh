@@ -15,6 +15,7 @@
 #                            order: create_prompts, sft_generate, train_sft, train_rl, evaluate.
 #   GEN_MODEL=HF_ID          model that writes the SFT data (default: Qwen/Qwen3-14B; sql: Qwen/Qwen3-32B)
 #   GPUS=N                   data-parallel size for sft_generate and evaluate (default: 1)
+#   EVAL_SPLIT=NAME          prompts split evaluate runs on (default: rl_val for leetcode_o3, else eval)
 #   RUN_ID_SFT=ID            SFT run folder that train_sft writes and train_rl starts from
 #                            (default: MM_DD-no_hint_reference-<MODEL>, today's date).
 #   RUN_ID_RL=ID             RL run folder that train_rl writes and evaluate reads
@@ -35,6 +36,7 @@ DATA_NAME=""
 PIPELINE="train_rl"
 GEN_MODEL=""
 GPUS=1
+EVAL_SPLIT=""
 RUN_ID_SFT=""
 RUN_ID_RL=""
 for arg in "$@"; do
@@ -52,6 +54,7 @@ for arg in "$@"; do
     PIPELINE) PIPELINE="${value}" ;;
     GEN_MODEL) GEN_MODEL="${value}" ;;
     GPUS) GPUS="${value}" ;;
+    EVAL_SPLIT) EVAL_SPLIT="${value}" ;;
     RUN_ID_SFT) RUN_ID_SFT="${value}" ;;
     RUN_ID_RL) RUN_ID_RL="${value}" ;;
     *) echo "Unknown option: ${arg}" >&2; usage ;;
@@ -68,6 +71,10 @@ METHOD="no_hint_reference"
 TODAY="$(date +%m_%d)"
 RUN_ID_SFT="${RUN_ID_SFT:-${TODAY}-${METHOD}-${MODEL}}"
 RUN_ID_RL="${RUN_ID_RL:-${TODAY}-${METHOD}-${MODEL}}"
+# leetcode_o3's eval split is much harder than its training data, so evaluate on held-out rl_val.
+if [[ -z "${EVAL_SPLIT}" ]]; then
+  if [[ "${DATA_NAME}" == leetcode_o3 ]]; then EVAL_SPLIT=rl_val; else EVAL_SPLIT=eval; fi
+fi
 
 STEPS=(create_prompts sft_generate train_sft train_rl evaluate)
 IFS=',' read -ra REQUESTED <<< "${PIPELINE}"
@@ -136,6 +143,7 @@ if wants train_rl; then
     --sft-model "$(method_model_path "${DATA_NAME}" "${METHOD}" sft "${RUN_ID_SFT}")" \
     --data-name "${DATA_NAME}" \
     --overwrite  \
+    --override trainer.val_before_train=True \
     --override actor_rollout_ref.rollout.val_kwargs.do_sample=True \
                actor_rollout_ref.rollout.val_kwargs.temperature=1 \
                actor_rollout_ref.rollout.val_kwargs.n=1
@@ -151,5 +159,6 @@ if wants evaluate; then
     --model rl \
     --data-parallel-size "${GPUS}" \
     --async \
-    --num-samples 10
+    --num-samples 10 \
+    --split "${EVAL_SPLIT}"
 fi

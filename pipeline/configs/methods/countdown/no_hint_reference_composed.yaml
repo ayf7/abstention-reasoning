@@ -1,0 +1,9 @@
+# K independent problems per datapoint, answered in <answer_i> tags.
+# K is passed per command with --compose-k and appears in artifact names
+# (e.g. eval__no_hint_reference_composed__k3.json).
+template_variant: no_hint_reference_composed
+composed: true
+reward_function: compute_score
+reward_kwargs: {}
+# RL loop: verl/recipe/methods/no_hint_reference.py
+rl_method: no_hint_reference

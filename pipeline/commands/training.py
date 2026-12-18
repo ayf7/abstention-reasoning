@@ -2047,8 +2047,15 @@ def train_rl(
         import shutil
         print("Cleaning up checkpoints...")
         if checkpoints_dir.exists():
-            shutil.rmtree(checkpoints_dir)
-            print(f"  Removed: {checkpoints_dir}")
+            # .hydra/config.yaml is how evaluate recovers the run's response budget.
+            for entry in checkpoints_dir.iterdir():
+                if entry.name == ".hydra":
+                    continue
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            print(f"  Removed checkpoints in {checkpoints_dir} (kept .hydra/)")
         print("Cleanup complete.")
     elif cleanup_checkpoints and keep_state:
         # Keep only the last checkpoint (with optimizer state), remove the rest

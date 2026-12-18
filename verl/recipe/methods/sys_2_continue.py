@@ -4,7 +4,8 @@ The hint loop (verl/workers/rollout/hint_loop.py) injects the next hint after ea
 injected text is excluded from the loss (its document_mask is 0, which becomes the
 response mask). Reward: correctness, minus hint_penalty per hint, minus exhausted_penalty
 per request past the last hint; more than max_exhausted_requests of those scores 0.
-Defaults are train_rl's, the same for every task (no per-task rl_params). Lengths: the
+Defaults are train_rl's; leetcode's rl_params cap it at 100 steps (validation accuracy has
+plateaued by then and longer runs drift to 0 hints). Lengths: the
 model writes at most think_budget tokens of its own (2048, as the other methods' response)
 and the response also holds hint_budget tokens of injected hint text, so the response is
 think_budget + hint_budget. Composed runs (K subparts) scale both by K.
