@@ -223,8 +223,7 @@ its complete solution; the empty subset explicitly says
 `No subpart solutions provided`. Answers use the usual numbered composed tags.
 For LeetCode, a subpart's solution is its gold code (the last hint level) in a
 ```` ```python ```` block, and each subpart renders like a single-problem prompt
-(statement, starter code, answer kind; the hint version also adds the runtime
-requirement, as single-problem `hint_reference` does).
+(statement, starter code, runtime requirement, answer kind).
 
 ```bash
 python -m pipeline create_prompts --task countdown --method hint_reference_composed \

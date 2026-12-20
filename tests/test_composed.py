@@ -335,7 +335,7 @@ class ComposedPromptsTests(unittest.TestCase):
                          [f"Solution().f{i}" for i in gt["source_indices"]])
         no_hint = load_json(create_prompts("leetcode", "no_hint_reference_composed", split_name="eval", compose_k=2))
         self.assertEqual([r["source_indices"] for r in no_hint], [r["source_indices"] for r in json_records[::4]])
-        self.assertNotIn("time complexity", no_hint[0]["prompt"][1]["content"])
+        self.assertIn("in O(1) time complexity", no_hint[0]["prompt"][1]["content"])
 
     def test_leetcode_stitch_grades_in_batch_calls(self):
         task = get_task("leetcode")

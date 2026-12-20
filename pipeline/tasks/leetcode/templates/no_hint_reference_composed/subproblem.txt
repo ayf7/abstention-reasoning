@@ -2,4 +2,6 @@
 
 {interface}
 
+Your solution must be implemented in {runtime} time complexity to be considered correct.
+
 The answer must be {answer_kind}.

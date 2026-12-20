@@ -54,7 +54,7 @@ class LeetCodeDataTests(unittest.TestCase):
         row = problem()
         for split in ("eval", "rl_val"):
             save_json(self.root / "leetcode/problems" / f"{split}.json", [row])
-            for method_name in ("baseline_o2", "hint_reference", "sys_2_continue"):
+            for method_name in ("baseline_o2", "no_hint_reference", "hint_reference", "sys_2_continue"):
                 with self.subTest(split=split, method=method_name):
                     method = Method.load(method_name, "leetcode")
                     output = create_prompts(
@@ -72,6 +72,7 @@ class LeetCodeDataTests(unittest.TestCase):
                         self.assertIn("Solution", content)
                         self.assertNotIn("{interface}", content)
                         self.assertNotIn("{runtime}", content)
+                        self.assertIn("implemented in O(1) time complexity", content)
                     if method_name == "hint_reference":
                         self.assertEqual([r["hint_level"] for r in records], [0, 1, 2, 3])
                         content = records[2]["prompt"][1]["content"]
