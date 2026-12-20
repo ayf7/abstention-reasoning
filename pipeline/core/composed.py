@@ -15,7 +15,7 @@ from pathlib import Path
 
 from pipeline.core.method import TASKS_ROOT
 
-COMPOSED_TASKS = ("math", "countdown")
+COMPOSED_TASKS = ("math", "countdown", "leetcode")
 
 _ANSWER_I = re.compile(r"<answer_(\d+)>(.*?)</answer_\1>", re.DOTALL | re.IGNORECASE)
 
@@ -96,16 +96,19 @@ def render_fields(template: str, fields: dict) -> str:
     return content
 
 
-def build_composed_fields(group: list[dict], subproblem_template: str) -> dict:
+def build_composed_fields(group: list[dict], subproblem_template: str, subproblem_fields=None) -> dict:
     """Template fields for one composed datapoint.
 
+    `subproblem_fields(problem)` gives the fields subproblem.txt is rendered
+    with (the task's `subproblem_fields`; default: the problem itself).
     `subproblems` is deliberately last: substitution runs in key order, so
     problem text (math LaTeX can contain `{...}`) is inserted after every other
     placeholder has been filled and is never itself rescanned.
     """
     k = len(group)
+    fields_of = subproblem_fields or (lambda p: p)
     blocks = [
-        f"Subpart {i}:\n{render_fields(subproblem_template, p)}"
+        f"Subpart {i}:\n{render_fields(subproblem_template, fields_of(p))}"
         for i, p in enumerate(group, start=1)
     ]
     answer_tags = "\n".join(f"<answer_{i}> ... </answer_{i}>" for i in range(1, k + 1))
@@ -150,34 +153,47 @@ class ComposedTask:
         return None
 
     def check_correctness_batch(self, primitives: list[dict], generations: list[str]) -> list[tuple[bool, dict]]:
-        return [self.check_correctness(p, g) for p, g in zip(primitives, generations)]
+        """All subparts of all datapoints go to the base checker in one batch call."""
+        answers_per = []
+        flat_gts, flat_gens = [], []
+        for primitive, generation in zip(primitives, generations):
+            subproblems = list(primitive["subproblems"])
+            answers = extract_composed_answers(generation, len(subproblems))
+            answers_per.append(answers)
+            for answer, sub_gt in zip(answers, subproblems):
+                if answer is not None:
+                    # Reuse the base checker, which reads a single <answer> tag.
+                    flat_gts.append(sub_gt)
+                    flat_gens.append(f"<answer>{answer}</answer>")
+        flat = iter(self.base.check_correctness_batch(flat_gts, flat_gens) if flat_gts else [])
+        out = []
+        for generation, answers in zip(generations, answers_per):
+            k = len(answers)
+            subpart_correct, subpart_meta = [], []
+            for answer in answers:
+                if answer is None:
+                    ok, meta = False, {"predicted_answer": None, "error": "no_answer_tag"}
+                else:
+                    ok, meta = next(flat)
+                subpart_correct.append(bool(ok))
+                subpart_meta.append(meta)
+            n_correct = sum(subpart_correct)
+            meta = {
+                "predicted_answer": answers,
+                "subpart_correct": subpart_correct,
+                "n_subparts_correct": n_correct,
+                "num_subparts": k,
+                "subpart_metadata": subpart_meta,
+            }
+            if all(a is None for a in answers):
+                meta["error"] = "no_answer_tag"
+            if self.subpart_requests:
+                meta["malformed_reason"] = composed_hint_malformed(generation, k)
+            out.append((n_correct == k, meta))
+        return out
 
     def check_correctness(self, primitive: dict, generation: str) -> tuple[bool, dict]:
-        subproblems = primitive["subproblems"]
-        k = len(subproblems)
-        answers = extract_composed_answers(generation, k)
-        subpart_correct, subpart_meta = [], []
-        for answer, sub_gt in zip(answers, subproblems):
-            if answer is None:
-                ok, meta = False, {"predicted_answer": None, "error": "no_answer_tag"}
-            else:
-                # Reuse the base checker, which reads a single <answer> tag.
-                ok, meta = self.base.check_correctness(sub_gt, f"<answer>{answer}</answer>")
-            subpart_correct.append(bool(ok))
-            subpart_meta.append(meta)
-        n_correct = sum(subpart_correct)
-        meta = {
-            "predicted_answer": answers,
-            "subpart_correct": subpart_correct,
-            "n_subparts_correct": n_correct,
-            "num_subparts": k,
-            "subpart_metadata": subpart_meta,
-        }
-        if all(a is None for a in answers):
-            meta["error"] = "no_answer_tag"
-        if self.subpart_requests:
-            meta["malformed_reason"] = composed_hint_malformed(generation, k)
-        return n_correct == k, meta
+        return self.check_correctness_batch([primitive], [generation])[0]
 
     def filter_for_sft(self, examples: list[dict], include_wrong_valid_format: bool = False,
                        nested_request: bool = False, **kwargs) -> list[dict]:

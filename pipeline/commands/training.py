@@ -1636,7 +1636,9 @@ def train_rl(
         reward_kwargs["base_reward_path"] = str(Path(reward_function_path).resolve())
         reward_kwargs["base_reward_name"] = reward_function_name
         reward_function_path = repo_root / "verl/recipe/shared/composed_reward.py"
-        reward_function_name = "compute_score"
+        # verl's batch reward manager (LeetCode) passes whole lists.
+        reward_function_name = ("compute_score_batch" if get_task(task_name).rl_reward_manager == "batch"
+                                else "compute_score")
 
     # Per-sample tasks score <abstain> through the shared wrapper, which also passes any
     # other scorer name (a registered method picks its own) through to the task's file

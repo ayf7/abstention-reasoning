@@ -563,8 +563,15 @@ def composed_solution_hint(primitive: dict, task_name: str) -> str:
 
     Countdown hints are progressive subexpressions whose last one is the whole
     answer expression, so the last hint alone is the solution. Math hints are
-    solution steps, so all of them are joined in order.
+    solution steps, so all of them are joined in order. LeetCode's last hint step
+    holds the gold code, given as a fenced Python block.
     """
+    if task_name == "leetcode":
+        steps = primitive.get("hint_steps") or []
+        code = steps[-1].get("code") if steps else None
+        if not code:
+            raise ValueError(f"Problem {primitive.get('index')} has no gold code in its last hint step")
+        return f"```python\n{str(code).strip()}\n```"
     hints = _extract_hints_list(primitive)
     if not hints:
         raise ValueError(f"Problem {primitive.get('index')} has no hints to build a solution from")
@@ -638,7 +645,7 @@ def _composed_prompt_records(
         solutions = [composed_solution_hint(p, task_name) for p in group] if fixed_hints else []
         for subset in subsets:
             record_index = len(records)
-            fields = build_composed_fields(group, subproblem_template)
+            fields = build_composed_fields(group, subproblem_template, task.subproblem_fields)
             record = _composed_base_record(task, task_name, method, group, record_index, split_name)
             if fixed_hints:
                 hint_sequence = "\n\n".join(
@@ -823,7 +830,7 @@ def stitch_composed_sft(
     for p in problems:
         by_gt.setdefault(gt_key(task.get_ground_truth(p)), []).append(p)
 
-    traces: dict = {}
+    candidates_to_grade: list[tuple[dict, tuple[str, str], dict]] = []
     counts = {"source": 0, "correct": 0, "bad_format": 0, "unmatched": 0, "regrade_failed": 0}
     for rec in load_json(source_path):
         counts["source"] += 1
@@ -842,7 +849,15 @@ def stitch_composed_sft(
         if problem is None:
             counts["unmatched"] += 1
             continue
-        ok, _ = task.check_correctness(task.get_ground_truth(problem), f"<answer>{trace[1]}</answer>")
+        candidates_to_grade.append((problem, trace, rec))
+
+    # One batch call: LeetCode grades through its verifier service.
+    regraded = task.check_correctness_batch(
+        [task.get_ground_truth(problem) for problem, _, _ in candidates_to_grade],
+        [f"<answer>{trace[1]}</answer>" for _, trace, _ in candidates_to_grade],
+    ) if candidates_to_grade else []
+    traces: dict = {}
+    for (problem, trace, rec), (ok, _) in zip(candidates_to_grade, regraded):
         if not ok:
             counts["regrade_failed"] += 1
             continue
@@ -868,7 +883,7 @@ def stitch_composed_sft(
     )
     records_per_group = len(prompt_records) // len(groups) if groups else 0
 
-    records = []
+    generations = []
     for position, record in enumerate(prompt_records):
         indices = record["source_indices"]
         record["stitch_round"] = group_rounds[position // records_per_group]
@@ -880,12 +895,16 @@ def stitch_composed_sft(
             }
             if set(hinted_solutions) != set(record["hinted_subparts"]):
                 raise ValueError(f"Prompt {record['index']}: hint_sequence does not match hinted_subparts")
-        generation = stitched_composed_generation([traces[i][0] for i in indices], hinted_solutions)
-        correct, metadata = composed_task.check_correctness(record["ground_truth"], generation)
+        generations.append(stitched_composed_generation([traces[i][0] for i in indices], hinted_solutions))
+
+    graded = composed_task.check_correctness_batch(
+        [record["ground_truth"] for record in prompt_records], generations)
+    records = []
+    for record, generation, (correct, metadata) in zip(prompt_records, generations, graded):
         if not correct:
             counts["regrade_failed"] += 1
             continue
-        sources = [traces[i][1] for i in indices]
+        sources = [traces[i][1] for i in record["source_indices"]]
         record.update({
             "generation": generation,
             "correct": True,

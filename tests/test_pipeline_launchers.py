@@ -826,6 +826,19 @@ class ComposedPipelineLauncherTests(unittest.TestCase):
                     self.assertEqual(rl[rl.index("--reward-kwargs") + 1],
                                      f"compose_aggregate={rl_id.rsplit('-', 1)[1]}")
 
+    def test_composed_eval_split_and_overlong_filter(self):
+        for method in self.METHODS:
+            for task, data_name, options, split in (("math", None, (), "eval"),
+                                                    ("leetcode", "leetcode_o3", (), "rl_val"),
+                                                    ("leetcode", "leetcode_o3", ("EVAL_SPLIT=eval",), "eval")):
+                with self.subTest(method=method, data_name=data_name, options=options):
+                    commands = self.launch(method, "PIPELINE=train_rl,evaluate", *options, task=task,
+                                           data_name=data_name, all_commands=True)
+                    (ev,) = self.by_name(commands, "evaluate")
+                    self.assertEqual(ev[ev.index("--split") + 1], split)
+                    (rl,) = self.by_name(commands, "train_rl")
+                    self.assertIn("data.filter_overlong_prompts=True", rl)
+
     def test_composed_sft_data_paths(self):
         ds = "data/math_o3/sft_datasets"
         for method in self.METHODS:
@@ -892,7 +905,7 @@ class ComposedPipelineLauncherTests(unittest.TestCase):
 
     def test_composed_rejects_unsupported_tasks_and_options(self):
         for method in ("no_hint_reference_composed", "hint_reference_composed"):
-            for options, task in ((("PIPELINE=evaluate",), "leetcode"),
+            for options, task in ((("PIPELINE=evaluate",), "sql"),
                                   (("COMPOSE_AGGREGATE=max",), "math"),
                                   (("SFT_MODE=direct",), "math"),
                                   (("positional",), "math")):

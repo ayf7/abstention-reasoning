@@ -661,6 +661,13 @@ class LeetCodeTask(BaseTask):
             fields["runtime"] = _runtime(primitive["complexity"])
         return fields
 
+    def subproblem_fields(self, primitive: dict) -> dict:
+        """Composed subproblem fields: format_prompt's fields, with the problem text last
+        so it is substituted after every other placeholder (see build_composed_fields)."""
+        fields = self._prompt_fields(primitive)
+        problem = fields.pop("problem")
+        return {**fields, "problem": problem}
+
     def enrich_primitive_for_rl(self, primitive: dict) -> dict:
         # verl substitutes every primitive field into the runtime template;
         # carry only what the template uses (tests live in ground_truth).

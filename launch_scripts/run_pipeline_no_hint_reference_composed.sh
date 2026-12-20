@@ -1,6 +1,6 @@
 #!/bin/bash
 # Full no_hint_reference_composed (formerly baseline_composed) pipeline: K independent
-# problems per datapoint, answered in <answer_i> tags, no hints (math and countdown only).
+# problems per datapoint, answered in <answer_i> tags, no hints (math, countdown and leetcode).
 #   create_prompts -> sft_generate -> train_sft -> train_rl -> evaluate
 # train_sft starts from a trained no_hint_reference RL model (INIT_RUN_ID), which by
 # default also writes the single-problem traces that get stitched into SFT data.
@@ -10,7 +10,7 @@
 #          HF_MODEL=Qwen/Qwen2.5-3B DATA_NAME=countdown \
 #          INIT_RUN_ID=12_04-no_hint_reference-qwen2.5-3b PIPELINE=create_prompts,sft_generate,train_sft,train_rl
 # All arguments are named; keys are case-insensitive. Required:
-#   TASK=NAME                math or countdown
+#   TASK=NAME                math, countdown or leetcode
 #   MODEL=SHORT_NAME         model short name used in run IDs (e.g. qwen3-4b)
 #   HF_MODEL=HF_ID           Hugging Face base model (recorded in the banner only)
 #   DATA_NAME=NAME           data/models namespace (e.g. math_o3)
@@ -28,6 +28,7 @@
 #   COMPOSE_AGGREGATE=AGG    RL reward over subparts: mean (partial credit) or min (all K
 #                            correct) (default: mean)
 #   TOTAL_STEPS=N            train_rl steps (default: 400)
+#   EVAL_SPLIT=NAME          prompts split evaluate runs on (default: rl_val for leetcode_o3, else eval)
 #   RUN_ID_SFT=ID            SFT run folder and wandb name that train_sft writes and train_rl
 #                            starts from (default: MM_DD-no_hint_reference_composed-<MODEL>-k<K>-stitched,
 #                            today's date).
@@ -49,7 +50,7 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 
-usage() { sed -n '2,47p' "$0" >&2; exit 1; }
+usage() { sed -n '2,48p' "$0" >&2; exit 1; }
 
 TASK=""
 MODEL=""
@@ -59,6 +60,7 @@ INIT_RUN_ID=""
 PIPELINE="train_rl"
 COMPOSE_K=2
 GEN_MODEL=""
+EVAL_SPLIT=""
 STITCH_ROUNDS=1
 GPUS=1
 COMPOSE_AGGREGATE="mean"
@@ -85,6 +87,7 @@ for arg in "$@"; do
     GPUS) GPUS="${value}" ;;
     COMPOSE_AGGREGATE) COMPOSE_AGGREGATE="${value}" ;;
     TOTAL_STEPS) TOTAL_STEPS="${value}" ;;
+    EVAL_SPLIT) EVAL_SPLIT="${value}" ;;
     RUN_ID_SFT) RUN_ID_SFT="${value}" ;;
     RUN_ID_RL) RUN_ID_RL="${value}" ;;
     *) echo "Unknown option: ${arg}" >&2; usage ;;
@@ -99,13 +102,18 @@ done
 
 METHOD="no_hint_reference_composed"
 case "${TASK}" in
-  math|countdown) ;;
-  *) echo "${METHOD} supports only math and countdown (got: ${TASK})" >&2; exit 1 ;;
+  math|countdown|leetcode) ;;
+  *) echo "${METHOD} supports only math, countdown and leetcode (got: ${TASK})" >&2; exit 1 ;;
 esac
 case "${COMPOSE_AGGREGATE}" in
   mean|min) ;;
   *) echo "Unknown COMPOSE_AGGREGATE: ${COMPOSE_AGGREGATE} (expected mean or min)" >&2; exit 1 ;;
 esac
+
+# leetcode_o3's eval split is much harder than its training data, so evaluate on held-out rl_val.
+if [[ -z "${EVAL_SPLIT}" ]]; then
+  if [[ "${DATA_NAME}" == leetcode_o3 ]]; then EVAL_SPLIT=rl_val; else EVAL_SPLIT=eval; fi
+fi
 
 STEPS=(create_prompts sft_generate train_sft train_rl evaluate)
 IFS=',' read -ra REQUESTED <<< "${PIPELINE}"
@@ -230,7 +238,9 @@ if wants train_rl; then
     --reward-kwargs compose_aggregate="${COMPOSE_AGGREGATE}" \
     --override actor_rollout_ref.rollout.val_kwargs.do_sample=True \
                actor_rollout_ref.rollout.val_kwargs.temperature=1 \
-               actor_rollout_ref.rollout.val_kwargs.n=1
+               actor_rollout_ref.rollout.val_kwargs.n=1 \
+               data.filter_overlong_prompts=True \
+               data.filter_overlong_prompts_workers=8
 fi
 
 if wants evaluate; then
@@ -243,5 +253,6 @@ if wants evaluate; then
     --model rl \
     --data-parallel-size "${GPUS}" \
     --async \
-    --num-samples 10
+    --num-samples 10 \
+    --split "${EVAL_SPLIT}"
 fi

@@ -1,0 +1,5 @@
+{problem}
+
+{interface}
+
+The answer must be {answer_kind}.

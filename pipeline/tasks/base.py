@@ -77,6 +77,10 @@ class BaseTask:
     def check_correctness_batch(self, primitives: list[dict], generations: list[str]) -> list[tuple[bool, dict]]:
         return [self.check_correctness(p, g) for p, g in zip(primitives, generations)]
 
+    def subproblem_fields(self, primitive: dict) -> dict:
+        """Fields a composed method's subproblem.txt is rendered with (the problem itself)."""
+        return primitive
+
     # Fractional [start, end) ranges over the shuffled primitive order.
     # Tasks override this to declare their own layout; a task need not define
     # every split (code_output has no rl_val), so callers that sweep "all"

@@ -1,0 +1,7 @@
+You are given a problem with {num_subparts} independent subparts. Each subpart is a programming problem to solve in Python.
+
+{subproblems}
+
+Think through all subparts step by step in <think> </think> tags. When you are finished thinking, close with </think> and IMMEDIATELY provide the final answer to every subpart, each in its own numbered tag, with no other text:
+{answer_tags}
+Each answer must be the code that subpart asks for, as plain Python code, with no markdown fences.

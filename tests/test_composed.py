@@ -29,6 +29,21 @@ def countdown_problems(n):
     ]
 
 
+def leetcode_problems(n):
+    return [
+        {"index": i, "task_id": f"p{i}", "variant": "Easy", "mode": "module",
+         "problem": f"Return {i} plus x. Example: {{'x': 1}}",
+         "starter_code": f"class Solution:\n    def f{i}(self, x: int) -> int:",
+         "complexity": {"time": "O(1)", "variables": []},
+         "setup": "", "entry": f"Solution().f{i}", "tests": ["1"], "expected": [str(i + 1)],
+         "gold": f"class Solution:\n    def f{i}(self, x):\n        return x + {i}",
+         "hint_steps": [{"insight": ["Add."], "code": None, "pseudocode": None},
+                        {"insight": None, "code": f"class Solution:\n    def f{i}(self, x):\n        return x + {i}",
+                         "pseudocode": None}]}
+        for i in range(n)
+    ]
+
+
 class ComposedPromptsTests(unittest.TestCase):
     def setUp(self):
         temp_dir = tempfile.TemporaryDirectory()
@@ -297,6 +312,55 @@ class ComposedPromptsTests(unittest.TestCase):
                     self.assertIn(f"<answer_{i}> {index} + 1 </answer_{i}>", row["generation"])
         self.assertEqual(len(ComposedTask(task).filter_for_sft(records)), len(records))
 
+    def test_leetcode_subparts_use_the_task_prompt_fields_and_gold_code_hints(self):
+        problems = leetcode_problems(4)
+        for split in ("eval", "rl_val"):
+            save_json(self.data_root / "leetcode" / "problems" / f"{split}.json", problems)
+        method = Method.load("hint_reference_composed", "leetcode")
+        json_records = load_json(create_prompts("leetcode", "hint_reference_composed", split_name="eval", compose_k=2))
+        parquet = create_prompts("leetcode", "hint_reference_composed", split_name="rl_val", compose_k=2)
+        rendered = load_prompts(parquet, template=method.load_template("leetcode", "rl"))
+        self.assertEqual(len(json_records), 2 * 4)
+        for content in (json_records[3]["prompt"][1]["content"], rendered[3]["prompt"][0]["content"]):
+            for i in json_records[3]["source_indices"]:
+                self.assertIn(f"Return {i} plus x. Example: {{'x': 1}}", content)
+                self.assertIn(f"def f{i}(self, x: int) -> int:", content)
+                self.assertIn(f"Solution to Subpart", content)
+                self.assertIn(f"```python\nclass Solution:\n    def f{i}(self, x):\n        return x + {i}\n```", content)
+            self.assertIn("complete Python file", content)
+            self.assertIn("in O(1) time complexity", content)
+            self.assertNotRegex(content, r"\{(problem|interface|runtime|answer_kind|hint_sequence|subproblems)\}")
+        gt = json_records[0]["ground_truth"]
+        self.assertEqual([sub["entry"] for sub in gt["subproblems"]],
+                         [f"Solution().f{i}" for i in gt["source_indices"]])
+        no_hint = load_json(create_prompts("leetcode", "no_hint_reference_composed", split_name="eval", compose_k=2))
+        self.assertEqual([r["source_indices"] for r in no_hint], [r["source_indices"] for r in json_records[::4]])
+        self.assertNotIn("time complexity", no_hint[0]["prompt"][1]["content"])
+
+    def test_leetcode_stitch_grades_in_batch_calls(self):
+        task = get_task("leetcode")
+        problems = leetcode_problems(5)
+        save_json(self.data_root / "leetcode" / "problems" / "sft_train.json", problems)
+        source = [{"index": p["index"], "ground_truth": task.get_ground_truth(p), "correct": True,
+                   "generation": f" Add {p['index']}.\n</think>\n\n<answer>\n{p['gold']}\n</answer>"}
+                  for p in problems]
+        src = self.data_root / "src.json"
+        save_json(src, source)
+        calls = []
+
+        def fake_batch(primitives, generations):
+            calls.append(len(generations))
+            return [(f"x + {p['entry'][-1]}" in g, {}) for p, g in zip(primitives, generations)]
+
+        with patch.object(type(task), "check_correctness_batch", lambda self, ps, gs: fake_batch(ps, gs)):
+            output = stitch_composed_sft("leetcode", "hint_reference_composed", 2, "sft_train", src)
+        records = load_json(output)
+        self.assertEqual(len(records), 2 * 4)
+        # One call re-grades the traces, one grades every subpart of every stitched record.
+        self.assertEqual(calls, [5, 2 * 4 * 2])
+        hinted = next(r for r in records if r["hinted_subparts"] == [1])
+        self.assertIn("For subpart 1, the expert tells me that the solution is ```python", hinted["generation"])
+
     def test_requires_k_and_rejects_unsupported_task(self):
         with self.assertRaises(ValueError):
             create_prompts("countdown", method_name="no_hint_reference_composed", split_name="eval")
@@ -355,31 +419,33 @@ class ComposedGradingTests(unittest.TestCase):
         class LaunchCaptured(Exception):
             pass
 
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            with patch("pipeline.core.method.DATA_ROOT", root):
-                method = Method.load("hint_reference_composed", "countdown")
-                method.set_compose_k(2)
-                for split in ("rl_train", "rl_val"):
-                    path = method.formatted_path("countdown", split)
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.touch()
-                with patch("subprocess.run", side_effect=LaunchCaptured) as launch, \
-                     self.assertRaises(LaunchCaptured):
-                    train_rl("countdown", method_name="hint_reference_composed", compose_k=2,
-                             run_id="test", base_model=str(root / "base"),
-                             output_path=root / "output", wandb=False)
-                command = launch.call_args.args[0]
-                self.assertIn(f"custom_reward_function.path={REPO}/verl/recipe/shared/composed_reward.py", command)
-                self.assertIn("+method.name=hint_reference", command)
-                self.assertIn("+method.params.reward_function=compute_score", command)
-                self.assertIn("+custom_reward_function.reward_kwargs.base_reward_name=compute_score", command)
-                self.assertIn("+custom_reward_function.reward_kwargs.compose_aggregate=mean", command)
-                self.assertTrue(any("rl_train__hint_reference_composed__k2.parquet" in arg for arg in command))
-                self.assertTrue(any("rl_val__hint_reference_composed__k2.parquet" in arg for arg in command))
-                self.assertFalse(any("subpart_requests=" in arg for arg in command))
-                self.assertFalse(any("hint_penalty=" in arg for arg in command))
-
+        for task, reward_name in (("countdown", "compute_score"), ("leetcode", "compute_score_batch")):
+            with self.subTest(task=task), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with patch("pipeline.core.method.DATA_ROOT", root):
+                    method = Method.load("hint_reference_composed", task)
+                    method.set_compose_k(2)
+                    for split in ("rl_train", "rl_val"):
+                        path = method.formatted_path(task, split)
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.touch()
+                    with patch("subprocess.run", side_effect=LaunchCaptured) as launch, \
+                         self.assertRaises(LaunchCaptured):
+                        train_rl(task, method_name="hint_reference_composed", compose_k=2,
+                                 run_id="test", base_model=str(root / "base"),
+                                 output_path=root / "output", wandb=False)
+                    command = launch.call_args.args[0]
+                    self.assertIn(f"custom_reward_function.path={REPO}/verl/recipe/shared/composed_reward.py", command)
+                    self.assertIn("+method.name=hint_reference", command)
+                    self.assertIn(f"+method.params.reward_function={reward_name}", command)
+                    self.assertEqual("reward_model.reward_manager=batch" in command, task == "leetcode")
+                    self.assertIn(f"+custom_reward_function.reward_kwargs.base_reward_path={REPO}/verl/recipe/{task}/reward_function.py", command)
+                    self.assertIn("+custom_reward_function.reward_kwargs.base_reward_name=compute_score", command)
+                    self.assertIn("+custom_reward_function.reward_kwargs.compose_aggregate=mean", command)
+                    self.assertTrue(any("rl_train__hint_reference_composed__k2.parquet" in arg for arg in command))
+                    self.assertTrue(any("rl_val__hint_reference_composed__k2.parquet" in arg for arg in command))
+                    self.assertFalse(any("subpart_requests=" in arg for arg in command))
+                    self.assertFalse(any("hint_penalty=" in arg for arg in command))
 
 class ComposedRewardTests(unittest.TestCase):
     def setUp(self):
@@ -401,6 +467,36 @@ class ComposedRewardTests(unittest.TestCase):
         self.assertAlmostEqual(mean["score"], 0.55)
         self.assertFalse(mean["correct"])
         self.assertEqual(sorted(both), sorted(one))
+
+    def test_batch_scorer_scores_every_subpart_in_one_base_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "base.py"
+            base.write_text(
+                "CALLS = []\n"
+                "def compute_score(data_sources, solution_strs, ground_truths, extra_infos=None, uids=None,\n"
+                "                  format_score=0.1, **kwargs):\n"
+                "    CALLS.append((list(solution_strs), list(uids)))\n"
+                "    out = []\n"
+                "    for s, gt in zip(solution_strs, ground_truths):\n"
+                "        bad = '<answer>' not in s\n"
+                "        ok = not bad and f\"<answer>{gt['want']}</answer>\" in s\n"
+                "        out.append({'score': 1.0 if ok else (0.0 if bad else format_score),\n"
+                "                    'correct': float(ok), 'malformed': float(bad), 'too_slow': 0.0})\n"
+                "    return out\n")
+            gt = {"num_subparts": 2, "subproblems": [{"want": "a"}, {"want": "b"}]}
+            rollouts = ["t</think><answer_1>a</answer_1><answer_2>b</answer_2>",
+                        "t</think><answer_1>a</answer_1><answer_2>c</answer_2>",
+                        "t</think><answer_2>b</answer_2>"]
+            results = self.reward.compute_score_batch(
+                data_sources=["leetcode"] * 3, solution_strs=rollouts, ground_truths=[gt] * 3,
+                extra_infos=[{}] * 3, uids=["u0", "u1", "u2"], base_reward_path=str(base))
+            calls = self.reward._load_base(str(base), "compute_score").__globals__["CALLS"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], ["u0", "u0", "u1", "u1", "u2"])
+        self.assertEqual([(r["score"], r["correct"], r["n_subparts_correct"]) for r in results],
+                         [(1.0, True, 2), (0.55, False, 1), (0, False, 0)])
+        self.assertTrue(results[2]["malformed"])
+        self.assertEqual({tuple(sorted(r)) for r in results}.__len__(), 1)
 
     def test_rejects_malformed_answer_blocks(self):
         for answers in ("<answer_2>5 - 2</answer_2><answer_1>3 + 1</answer_1>",

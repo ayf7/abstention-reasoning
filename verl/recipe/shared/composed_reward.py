@@ -134,6 +134,81 @@ def compute_score(
     return _aggregate(results, compose_aggregate)
 
 
+def compute_score_batch(
+    data_sources,
+    solution_strs,
+    ground_truths,
+    extra_infos=None,
+    base_reward_path: str = None,
+    base_reward_name: str = "compute_score",
+    compose_aggregate: str = "mean",
+    **kwargs,
+) -> list[dict]:
+    """compute_score for tasks scored by verl's `batch` reward manager (LeetCode).
+
+    The base scorer takes whole lists, so every subpart of every rollout goes to
+    it in one call (one verifier-service call per step); each rollout is then
+    aggregated as in compute_score. Per-rollout list kwargs (uids, forced) are
+    repeated for each of the rollout's subparts.
+    """
+    if base_reward_path is None:
+        raise ValueError("composed compute_score_batch needs base_reward_path")
+    base = _load_base(base_reward_path, base_reward_name)
+    n = len(solution_strs)
+    extra_infos = list(extra_infos) if extra_infos is not None else [None] * n
+    per_rollout = {key: list(value) for key, value in kwargs.items()
+                   if value is not None and not isinstance(value, (str, bytes, dict))
+                   and hasattr(value, "__len__") and len(value) == n}
+    shared = {key: value for key, value in kwargs.items() if key not in per_rollout}
+
+    flat_src, flat_sol, flat_gt, flat_extra, owner = [], [], [], [], []
+    flat_per = {key: [] for key in per_rollout}
+    malformed = []
+    for i, (source, solution_str, gt) in enumerate(zip(data_sources, solution_strs, ground_truths)):
+        subproblems = _as_list(gt["subproblems"])
+        k = int(gt.get("num_subparts", len(subproblems)))
+        solution_str = normalize_requests(solution_str, k)
+        parts = split_composed_response(solution_str, k)
+        if parts is None:
+            # Scored by the base scorer on the prefix alone, as in compute_score.
+            cut = solution_str.rfind("</think>")
+            prefix = solution_str[:cut + len("</think>")] if cut >= 0 else solution_str
+            items = [(prefix, subproblems[0])]
+            malformed.append(True)
+        else:
+            prefix, answers = parts
+            items = [(f"{prefix}\n\n<answer>{answer}</answer>", sub_gt)
+                     for answer, sub_gt in zip(answers, subproblems)]
+            malformed.append(False)
+        for response, sub_gt in items:
+            flat_src.append(source)
+            flat_sol.append(response)
+            flat_gt.append(dict(sub_gt))
+            flat_extra.append(extra_infos[i])
+            owner.append(i)
+            for key in per_rollout:
+                flat_per[key].append(per_rollout[key][i])
+
+    flat_results = base(data_sources=flat_src, solution_strs=flat_sol, ground_truths=flat_gt,
+                        extra_infos=flat_extra, **flat_per, **shared)
+    grouped: list[list[dict]] = [[] for _ in range(n)]
+    for i, result in zip(owner, flat_results):
+        grouped[i].append(_as_dict(result))
+
+    out = []
+    for results, bad in zip(grouped, malformed):
+        if bad:
+            result = dict(results[0])
+            result.update(score=0, correct=False, malformed=True,
+                          n_subparts_correct=0, subpart_accuracy=0.0)
+            if "score_wo_hint_penalty" in result:
+                result["score_wo_hint_penalty"] = 0
+            out.append(result)
+        else:
+            out.append(_aggregate(results, compose_aggregate))
+    return out
+
+
 def _as_dict(result) -> dict:
     return dict(result) if isinstance(result, dict) else {"score": float(result)}
 

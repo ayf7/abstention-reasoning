@@ -216,11 +216,15 @@ its ordinary correctness metrics (abstention is not a correct solution).
 
 ### Method AC composed: fixed subpart solutions
 
-`hint_reference_composed` supports Math and Countdown. `create_prompts --compose-k K`
+`hint_reference_composed` supports Math, Countdown and LeetCode. `create_prompts --compose-k K`
 uses the same disjoint groups as `no_hint_reference_composed`, then emits all `2^K`
 solution subsets for each group on every split. Each selected subpart receives
 its complete solution; the empty subset explicitly says
 `No subpart solutions provided`. Answers use the usual numbered composed tags.
+For LeetCode, a subpart's solution is its gold code (the last hint level) in a
+```` ```python ```` block, and each subpart renders like a single-problem prompt
+(statement, starter code, answer kind; the hint version also adds the runtime
+requirement, as single-problem `hint_reference` does).
 
 ```bash
 python -m pipeline create_prompts --task countdown --method hint_reference_composed \
@@ -252,7 +256,7 @@ It initializes SFT from the latest dated `MM_DD-no_hint_reference-<model>/model`
 (`COMPOSE_AGGREGATE=min` for all-K) and no hint penalty. Set `SFT_MODEL` to skip SFT.
 
 `launch_scripts/run_pipeline_{no_hint_reference_composed,hint_reference_composed}.sh`
-run both composed methods the same way (math and countdown only):
+run both composed methods the same way (math, countdown and leetcode):
 - **SFT traces**: both stitch the same single-problem files,
   `sft_datasets/{sft_train,sft_val}__no_hint_reference__<gen>.json`. `GEN_MODEL`
   defaults to the `INIT_RUN_ID` model, so the traces come from the model that SFT starts
@@ -268,6 +272,8 @@ run both composed methods the same way (math and countdown only):
 - **RL defaults**: `COMPOSE_AGGREGATE=mean` (or `min`) and `TOTAL_STEPS=400`.
   Prompt and response budgets are each `2048·K` tokens (SFT max length `4096·K`).
   The default run IDs are `MM_DD-<method>-<model>-k<K>-stitched[-<aggregate>]`.
+- **Eval split**: `EVAL_SPLIT` (default `rl_val` for `leetcode_o3`, whose `eval` split is
+  much harder, else `eval`). `train_rl` drops prompts longer than the prompt budget.
 
 ### Method A: per-rollout predictor SFT
 
@@ -321,7 +327,7 @@ first (pod initialization clones the repository), then run
 
 ### Composed baseline: K problems per datapoint
 
-`no_hint_reference_composed` (countdown and math only) reads the existing partitions,
+`no_hint_reference_composed` (countdown, math and leetcode) reads the existing partitions,
 shuffles each with `--seed`, and groups problems into disjoint K-problem groups
 without replacement. A remainder of fewer than K problems is dropped. The prompt
 lists `Subpart 1..K` and asks for `<answer_1> ... </answer_1>` through
@@ -337,7 +343,8 @@ python -m pipeline evaluate --task countdown --method no_hint_reference_composed
 
 Each subpart is graded by the base task's checker. `correct` means all K
 subparts are correct. Evaluation also reports per-subpart accuracy, accuracy by
-position, and the distribution of correctly solved subparts.
+position, and the distribution of correctly solved subparts. Subparts are graded
+in one `check_correctness_batch` call, so LeetCode makes one verifier request.
 
 `train_sft` and `train_rl` also take `--compose-k`. Under RL, any method with
 `composed: true` routes its reward through `verl/recipe/shared/composed_reward.py`.
@@ -348,6 +355,9 @@ reward defaults to the mean over subparts (partial credit;
 `compose_aggregate: mean` in every composed config and the reward function's
 default). Pass `--reward-kwargs compose_aggregate=min` to pay only when all K
 subparts are correct.
+For tasks with the `batch` reward manager (LeetCode), training routes to
+`compute_score_batch`, which scores every subpart of every rollout in one base
+`compute_score` call (one verifier request per step).
 `launch_scripts/run_train_composer.sh` runs SFT then RL.
 
 SFT data can also be **stitched** from single-problem traces. Generating the
@@ -539,7 +549,8 @@ Evaluation uses that socket too, or starts a private service. See
 [verifier details](docs/leetcode_verifier.md).
 
 This integration retains the composed methods, existing generation backends,
-and CLI flags. It does not add composed LeetCode methods or import the LeetCode
+and CLI flags. `no_hint_reference_composed` and `hint_reference_composed` support
+LeetCode; the other composed methods do not. It does not import the LeetCode
 branch's async-only generation and answer-forcing refactors.
 
 ## Commands
