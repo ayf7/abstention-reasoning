@@ -130,6 +130,25 @@ class PipelineLauncherTests(unittest.TestCase):
                     f"models/math_o3/{method}_sft/{run_id}/model",
                 )
 
+    def test_sft_data_is_named_by_gen_model(self):
+        for method in ("no_hint_reference", "hint_reference"):
+            for extra, gen in (
+                ((), "qwen3-14b"),
+                (("GEN_MODEL=Qwen/Qwen3-32B",), "qwen3-32b"),
+                (("GEN_MODEL=models/math_o3/hint_reference_rl/12_01-hint_reference-qwen3-4b/model",),
+                 "12_01-hint_reference-qwen3-4b"),
+            ):
+                with self.subTest(method=method, extra=extra):
+                    commands = self.launch(
+                        method, *extra, "PIPELINE=sft_generate,train_sft", all_commands=True
+                    )
+                    paths = [f"data/math_o3/sft_datasets/{split}__{method}__{gen}.json"
+                             for split in ("sft_train", "sft_val")]
+                    generates = [c for c in commands if c[2] == "generate"]
+                    self.assertEqual([c[c.index("--output") + 1] for c in generates], paths)
+                    sft = next(c for c in commands if c[2] == "train_sft")
+                    self.assertEqual(sft[sft.index("--dataset") + 1], paths[0])
+                    self.assertEqual(sft[sft.index("--eval-dataset") + 1], paths[1])
     def test_hint_reference_rl_run_id_defaults_to_today(self):
         dated = "12_04-hint_reference-qwen3-4b"
         for extra, sft_id, rl_id in (
@@ -361,8 +380,11 @@ class RollbackPipelineLauncherTests(unittest.TestCase):
         for method in (
             "no_hint_reference", "hint_reference", "sys_2_continue",
             "sys_1_joint", "sys_2_rollback",
+            "no_hint_reference_composed", "hint_reference_composed",
         ):
             for task in ("math", "countdown", "leetcode"):
+                if method.endswith("_composed") and task == "leetcode":
+                    continue
                 with self.subTest(method=method, task=task):
                     options = ("THINK_BUDGET=3072",) if method == "sys_2_continue" else ()
                     args = self.launch(method, *options, "PIPELINE=evaluate", task=task)["evaluate"]
@@ -750,3 +772,131 @@ class ChainPipelineLauncherTests(unittest.TestCase):
                                 args[args.index("--results") + 1],
                                 f"models/{data_name}/{method}_rl/chosen-rl/evals/eval_10s.json",
                             )
+
+
+class ComposedPipelineLauncherTests(unittest.TestCase):
+    launch = PipelineLauncherTests.launch
+
+    INIT = "models/math_o3/no_hint_reference_rl/12_01-no_hint_reference-qwen3-4b/model"
+    TRACES = ("data/math_o3/sft_datasets/sft_train__no_hint_reference__12_01-no_hint_reference-qwen3-4b.json",
+              "data/math_o3/sft_datasets/sft_val__no_hint_reference__12_01-no_hint_reference-qwen3-4b.json")
+    METHODS = ("no_hint_reference_composed", "hint_reference_composed")
+    INIT_ID = "INIT_RUN_ID=12_01-no_hint_reference-qwen3-4b"
+
+    def run_composed(self, method, *options, existing=None):
+        return self.launch(
+            method, self.INIT_ID, *options,
+            "PIPELINE=create_prompts,sft_generate,train_sft,train_rl,evaluate",
+            existing=(self.INIT, *(self.TRACES if existing is None else existing)), all_commands=True,
+        )
+
+    @staticmethod
+    def by_name(commands, name):
+        return [args for args in commands if args[2] == name]
+
+    def test_composed_run_ids_and_handoffs(self):
+        for method in self.METHODS:
+            for extra, sft_id, rl_id in (
+                ((), f"12_04-{method}-qwen3-4b-k2-stitched", f"12_04-{method}-qwen3-4b-k2-stitched-mean"),
+                (("COMPOSE_K=3", "COMPOSE_AGGREGATE=min"),
+                 f"12_04-{method}-qwen3-4b-k3-stitched", f"12_04-{method}-qwen3-4b-k3-stitched-min"),
+                (("RUN_ID_SFT=11_20-old-sft",), "11_20-old-sft", f"12_04-{method}-qwen3-4b-k2-stitched-mean"),
+            ):
+                with self.subTest(method=method, extra=extra):
+                    commands = self.run_composed(method, *extra)
+                    k = next((o.split("=")[1] for o in extra if o.startswith("COMPOSE_K=")), "2")
+                    (sft,) = self.by_name(commands, "train_sft")
+                    (rl,) = self.by_name(commands, "train_rl")
+                    (ev,) = self.by_name(commands, "evaluate")
+                    for args in (sft, rl, ev):
+                        self.assertEqual(args[args.index("--method") + 1], method)
+                        self.assertEqual(args[args.index("--compose-k") + 1], k)
+                    self.assertEqual(sft[sft.index("--run-id") + 1], sft_id)
+                    self.assertEqual(sft[sft.index("--base-model") + 1], self.INIT)
+                    self.assertEqual(rl[rl.index("--sft-model") + 1],
+                                     f"models/math_o3/{method}_sft/{sft_id}/model")
+                    self.assertEqual(rl[rl.index("--experiment-name") + 1], rl_id)
+                    self.assertEqual(rl[rl.index("--total-steps") + 1], "400")
+                    self.assertEqual(ev[ev.index("--run-id") + 1], rl_id)
+                    length = str(2048 * int(k))
+                    self.assertEqual(rl[rl.index("--max-response-length") + 1], length)
+                    self.assertNotIn("--max-new-tokens", ev)
+                    self.assertEqual(rl[rl.index("--max-prompt-length") + 1], length)
+                    self.assertEqual(sft[sft.index("--max-length") + 1], str(2 * 2048 * int(k)))
+                    self.assertEqual(rl[rl.index("--reward-kwargs") + 1],
+                                     f"compose_aggregate={rl_id.rsplit('-', 1)[1]}")
+
+    def test_composed_sft_data_paths(self):
+        ds = "data/math_o3/sft_datasets"
+        for method in self.METHODS:
+            for options, gen in (((), "12_01-no_hint_reference-qwen3-4b"),
+                                 (("GEN_MODEL=Qwen/Qwen3-14B",), "qwen3-14b")):
+                traces = [f"{ds}/{s}__no_hint_reference__{gen}.json" for s in ("sft_train", "sft_val")]
+                with self.subTest(method=method, gen=gen, traces="existing"):
+                    commands = self.run_composed(method, *options, existing=traces)
+                    self.assertFalse(self.by_name(commands, "generate"))
+                    stitches = self.by_name(commands, "stitch_composed_sft")
+                    self.assertEqual([a[a.index("--source") + 1] for a in stitches], traces)
+                    self.assertEqual(
+                        [a[a.index("--output") + 1] for a in stitches],
+                        [f"{ds}/{s}__{method}__k2__stitched-{gen}.json" for s in ("sft_train", "sft_val")],
+                    )
+                    (sft,) = self.by_name(commands, "train_sft")
+                    self.assertEqual(sft[sft.index("--dataset") + 1],
+                                     f"{ds}/sft_train__{method}__k2__stitched-{gen}.json")
+                    self.assertEqual(sft[sft.index("--eval-dataset") + 1],
+                                     f"{ds}/sft_val__{method}__k2__stitched-{gen}.json")
+
+            with self.subTest(method=method, rounds=3):
+                commands = self.run_composed(method, "STITCH_ROUNDS=3")
+                stitches = self.by_name(commands, "stitch_composed_sft")
+                self.assertEqual([a[a.index("--rounds") + 1] for a in stitches], ["3", "3"])
+                gen = "12_01-no_hint_reference-qwen3-4b"
+                self.assertEqual(stitches[0][stitches[0].index("--output") + 1],
+                                 f"{ds}/sft_train__{method}__k2__stitched-{gen}-r3.json")
+
+            with self.subTest(method=method, traces="missing"):
+                commands = self.run_composed(method, existing=(self.TRACES[1],))
+                (generate,) = self.by_name(commands, "generate")
+                self.assertEqual(generate[generate.index("--method") + 1], "no_hint_reference")
+                self.assertEqual(generate[generate.index("--model") + 1], self.INIT)
+                self.assertEqual(generate[generate.index("--split") + 1], "sft_train")
+                self.assertEqual(generate[generate.index("--num-samples") + 1], "8")
+                self.assertEqual(generate[generate.index("--sample-strategy") + 1], "random_correct")
+                self.assertEqual(generate[generate.index("--output") + 1], self.TRACES[0])
+                prompts = [a for a in self.by_name(commands, "create_prompts")
+                           if a[a.index("--method") + 1] == "no_hint_reference"]
+                self.assertEqual([a[a.index("--split") + 1] for a in prompts], ["sft_train"])
+                self.assertEqual(
+                    [a[a.index("--source") + 1] for a in self.by_name(commands, "stitch_composed_sft")],
+                    list(self.TRACES),
+                )
+
+    def test_composed_requires_init_for_train_sft_and_default_gen(self):
+        for method in self.METHODS:
+            for options, message in (
+                (("PIPELINE=train_sft",), "need INIT_RUN_ID"),
+                (("PIPELINE=sft_generate",), "need INIT_RUN_ID"),
+                (("PIPELINE=train_sft", "GEN_MODEL=Qwen/Qwen3-14B"), "need INIT_RUN_ID"),
+                (("PIPELINE=train_sft", "INIT_RUN_ID=missing"), "no_hint_reference RL model not found"),
+            ):
+                with self.subTest(method=method, options=options):
+                    result = self.launch(method, *options, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn("-m\npipeline", result.stdout)
+            with self.subTest(method=method, options="sft_generate with GEN_MODEL, no INIT_RUN_ID"):
+                commands = self.launch(method, "PIPELINE=sft_generate", "GEN_MODEL=Qwen/Qwen3-14B",
+                                       all_commands=True)
+                self.assertEqual(len(self.by_name(commands, "stitch_composed_sft")), 2)
+
+    def test_composed_rejects_unsupported_tasks_and_options(self):
+        for method in ("no_hint_reference_composed", "hint_reference_composed"):
+            for options, task in ((("PIPELINE=evaluate",), "leetcode"),
+                                  (("COMPOSE_AGGREGATE=max",), "math"),
+                                  (("SFT_MODE=direct",), "math"),
+                                  (("positional",), "math")):
+                with self.subTest(method=method, options=options):
+                    result = self.launch(method, *options, task=task, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout.count("pipeline"), 0)

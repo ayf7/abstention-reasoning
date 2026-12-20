@@ -216,29 +216,29 @@ its ordinary correctness metrics (abstention is not a correct solution).
 
 ### Method AC composed: fixed subpart solutions
 
-`method_ac_composed` supports Math and Countdown. `create_prompts --compose-k K`
-uses the same disjoint groups as `baseline_composed`, then emits all `2^K`
+`hint_reference_composed` supports Math and Countdown. `create_prompts --compose-k K`
+uses the same disjoint groups as `no_hint_reference_composed`, then emits all `2^K`
 solution subsets for each group on every split. Each selected subpart receives
 its complete solution; the empty subset explicitly says
 `No subpart solutions provided`. Answers use the usual numbered composed tags.
 
 ```bash
-python -m pipeline create_prompts --task countdown --method method_ac_composed \
+python -m pipeline create_prompts --task countdown --method hint_reference_composed \
   --compose-k 2 --split all --data-name countdown
 
-python -m pipeline stitch_composed_sft --task countdown --method method_ac_composed \
+python -m pipeline stitch_composed_sft --task countdown --method hint_reference_composed \
   --compose-k 2 --split sft_train \
-  --source data/countdown/sft_datasets/sft_train__no_hint_reference.json \
+  --source data/countdown/sft_datasets/sft_train__no_hint_reference__qwen3-14b.json \
   --data-name countdown
 ```
 
-Like `baseline_composed` stitching, this consumes the **existing prompt datapoints**:
-it preserves their groups, order, and hint subsets, and skips datapoints unless
-every subpart has a usable correct unaided no_hint_reference trace, even hinted subparts.
+Like `no_hint_reference_composed` stitching, this **re-pairs the solved problems**:
+groups are formed only from problems with a usable correct unaided no_hint_reference
+trace, with the same seed and rounds giving both methods the same groups, and each group
+is expanded into every hint subset as in `create_prompts`.
 For hinted subparts, the target says "For subpart x, the expert tells me that
 the solution is [solution]" using the provided solution; unhinted subparts use
-their no_hint_reference reasoning. It writes one example per eligible datapoint and requires `--rounds 1`.
-The output has the `__stitched.json` suffix.
+their no_hint_reference reasoning. The output has the `__stitched.json` suffix.
 
 `bash launch_scripts/run_sft_data_composer_ac.sh countdown 2` prepares both SFT
 splits from existing `sft_{train,val}__no_hint_reference.json` files (shards also work).
@@ -248,8 +248,26 @@ its default data namespace is `math_o3`. Existing prompt files are reused.
 `run_train_composer_ac.sh` accepts the training launcher's usual arguments.
 It initializes SFT from the latest dated `MM_DD-no_hint_reference-<model>/model` run
 (ordered by `MM_DD`) in `models/<data-name>/no_hint_reference_rl/`, then runs RL using
-`rl_train`/`rl_val` and the same `baseline_composed` reward, with `min` aggregation
-and no hint penalty. Set `SFT_MODEL` to skip SFT.
+`rl_train`/`rl_val` and the same `no_hint_reference_composed` reward, with `mean` aggregation
+(`COMPOSE_AGGREGATE=min` for all-K) and no hint penalty. Set `SFT_MODEL` to skip SFT.
+
+`launch_scripts/run_pipeline_{no_hint_reference_composed,hint_reference_composed}.sh`
+run both composed methods the same way (math and countdown only):
+- **SFT traces**: both stitch the same single-problem files,
+  `sft_datasets/{sft_train,sft_val}__no_hint_reference__<gen>.json`. `GEN_MODEL`
+  defaults to the `INIT_RUN_ID` model, so the traces come from the model that SFT starts
+  from and `<gen>` is `<INIT_RUN_ID>`. An explicit `GEN_MODEL` (e.g. `Qwen/Qwen3-14B` →
+  `qwen3-14b`) uses the same naming as `run_pipeline_no_hint_reference.sh`.
+- **Missing traces**: `sft_generate` first generates any missing file there
+  (8 samples, `random_correct`). The stitched output is
+  `{split}__<method>__k<K>__stitched-<gen>[-r<STITCH_ROUNDS>].json`.
+- **SFT groups**: formed from the solved problems only (`STITCH_ROUNDS`, default 1,
+  disjoint groupings), not from the `create_prompts` SFT groups; RL and eval keep those.
+- **Starting model**: `train_sft` starts from a no_hint_reference RL model,
+  `INIT_RUN_ID` (`models/<DATA_NAME>/no_hint_reference_rl/<INIT_RUN_ID>`).
+- **RL defaults**: `COMPOSE_AGGREGATE=mean` (or `min`) and `TOTAL_STEPS=400`.
+  Prompt and response budgets are each `2048·K` tokens (SFT max length `4096·K`).
+  The default run IDs are `MM_DD-<method>-<model>-k<K>-stitched[-<aggregate>]`.
 
 ### Method A: per-rollout predictor SFT
 
@@ -303,17 +321,17 @@ first (pod initialization clones the repository), then run
 
 ### Composed baseline: K problems per datapoint
 
-`baseline_composed` (countdown and math only) reads the existing partitions,
+`no_hint_reference_composed` (countdown and math only) reads the existing partitions,
 shuffles each with `--seed`, and groups problems into disjoint K-problem groups
 without replacement. A remainder of fewer than K problems is dropped. The prompt
 lists `Subpart 1..K` and asks for `<answer_1> ... </answer_1>` through
 `<answer_K> ... </answer_K>`. `--compose-k` is required and is included in
-artifact names, e.g. `eval__baseline_composed__k3.json` and results
+artifact names, e.g. `eval__no_hint_reference_composed__k3.json` and results
 `evals/eval_k3.json`.
 
 ```bash
-python -m pipeline create_prompts --task countdown --method baseline_composed --compose-k 3 --split all
-python -m pipeline evaluate --task countdown --method baseline_composed --compose-k 3 \
+python -m pipeline create_prompts --task countdown --method no_hint_reference_composed --compose-k 3 --split all
+python -m pipeline evaluate --task countdown --method no_hint_reference_composed --compose-k 3 \
     --model models/countdown/no_hint_reference_rl/qwen2.5-1.5b/model --split eval --async
 ```
 
@@ -326,30 +344,31 @@ position, and the distribution of correctly solved subparts.
 That wrapper splits the answer block after the final `</think>` into K
 single-`<answer>` responses and scores each with the method's normal reward
 function, so structure checks and hint penalties carry over unchanged. The
-reward is the minimum over subparts by default; pass
-`--reward-kwargs compose_aggregate=mean` for partial credit.
+reward defaults to the mean over subparts (partial credit;
+`compose_aggregate: mean` in every composed config and the reward function's
+default). Pass `--reward-kwargs compose_aggregate=min` to pay only when all K
+subparts are correct.
 `launch_scripts/run_train_composer.sh` runs SFT then RL.
 
 SFT data can also be **stitched** from single-problem traces. Generating the
 composed prompts directly keeps a datapoint only if one sample solves all K
 subparts, which leaves little data on hard tasks (countdown: 113 of 676 at K=2).
 `stitch_composed_sft` instead takes correct single-problem generations on the
-same split, preserves the existing `create_prompts` groups, and keeps only groups
-where every subpart has a usable correct trace (`--rounds` must be 1). It writes
+same split and groups only the problems that have a usable correct trace: each of
+`--rounds` (default 1) shuffles them with `--seed + round` and chunks them into
+disjoint groups of K, skipping groups already used. It writes
 each subpart's reasoning under a `Subpart i:` header in one think block,
 followed by the K answer tags. Prompts match `create_prompts`; every target is
 re-graded. It supports methods without subpart requests only, such as
-`baseline_composed`.
+`no_hint_reference_composed`.
 
 ```bash
 python -m pipeline generate --task countdown --method no_hint_reference --split sft_train --async \
     --model Qwen/Qwen3-14B --num-samples 8 --sample-strategy random_correct \
     --output data/countdown/.scratch/sft_train__no_hint_reference__correct8.json
-python -m pipeline create_prompts --task countdown --method baseline_composed \
-    --compose-k 2 --split sft_train
 python -m pipeline stitch_composed_sft --task countdown --compose-k 2 --split sft_train \
     --source data/countdown/.scratch/sft_train__no_hint_reference__correct8.json
-# -> data/countdown/sft_datasets/sft_train__baseline_composed__k2__stitched.json
+# -> data/countdown/sft_datasets/sft_train__no_hint_reference_composed__k2__stitched.json
 ```
 
 `MODE=composed_stitched bash launch_scripts/run_sft_data.sh <task>` does both
@@ -363,9 +382,9 @@ its `hint_exprs` joined, for countdown its last `hint_expr` (the full
 expression). The model asks for one with `<request>i</request>` inside its think
 block. Ids outside 1..K make the rollout malformed. Asking again for a subpart
 already served returns `No more hints available.` and counts as an exhausted
-request. `max_hints` is set to K. The reward is the minimum over subparts first,
-then the hint penalty for the total number of hints used, e.g. `1 - 0.1 * hints`
-when all K subparts are correct.
+request. `max_hints` is set to K. The reward aggregates the subparts first (mean
+by default, or min), then applies the hint penalty for the total number of hints used,
+e.g. `1 - 0.1 * hints` when all K subparts are correct.
 
 SFT data (`MODE=composed_hints`) comes from a no-hint probe on the same prompts,
 which gives all-K and per-subpart pass rates. `--hint-mix` (keys 0..K) then
@@ -663,14 +682,15 @@ data/{data_name}/
         sft_val__method_c__qhr_predictions.json
 
     sft_datasets/   # + teacher rollouts and correctness labels.
-        sft_train__no_hint_reference.json
-        sft_val__no_hint_reference.json
+        # Pipeline launchers name SFT data by the generating model (GEN_MODEL), e.g. __qwen3-14b.
+        sft_train__no_hint_reference__qwen3-14b.json
+        sft_val__no_hint_reference__qwen3-14b.json
 
-        sft_train__sys_2_continue.json
-        sft_val__sys_2_continue.json
+        sft_train__sys_2_continue__hintmix-qwen3-14b.json
+        sft_val__sys_2_continue__hintmix-qwen3-14b.json
 
-        sft_train__hint_reference.json
-        sft_val__hint_reference.json
+        sft_train__hint_reference__qwen3-14b.json
+        sft_val__hint_reference__qwen3-14b.json
         sft_train__hint_reference__generations.internal.json  # not used for training. self-generated
         sft_val__hint_reference__generations.internal.json
 

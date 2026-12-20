@@ -13,7 +13,10 @@
 # Optional:
 #   PIPELINE=STEP[,STEP...]  steps to run (default: train_rl). They always run in pipeline
 #                            order: create_prompts, sft_generate, train_sft, train_rl, evaluate.
-#   GEN_MODEL=HF_ID          model that writes the SFT data (default: Qwen/Qwen3-14B; sql: Qwen/Qwen3-32B)
+#   GEN_MODEL=HF_ID          model that writes the SFT data (default: Qwen/Qwen3-14B; sql: Qwen/Qwen3-32B).
+#                            The SFT data is named by it:
+#                            data/<DATA_NAME>/sft_datasets/{sft_train,sft_val}__no_hint_reference__<gen>.json,
+#                            <gen> = lowercased GEN_MODEL short name (e.g. qwen3-14b).
 #   GPUS=N                   data-parallel size for sft_generate and evaluate (default: 1)
 #   EVAL_SPLIT=NAME          prompts split evaluate runs on (default: rl_val for leetcode_o3, else eval)
 #   RUN_ID_SFT=ID            SFT run folder that train_sft writes and train_rl starts from
@@ -27,7 +30,7 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 
-usage() { sed -n '2,24p' "$0" >&2; exit 1; }
+usage() { sed -n '2,28p' "$0" >&2; exit 1; }
 
 TASK=""
 MODEL=""
@@ -104,7 +107,11 @@ if [[ "${MODEL,,}" == *qwen3* ]]; then
   STRIP_THINK="--strip-think-tokens"
 fi
 
+DS_DIR="data/${DATA_NAME}/sft_datasets"
+SFT_SUFFIX="$(gen_model_short "${GEN_MODEL}")"
+
 echo "=== ${METHOD} pipeline: ${PIPELINE} | task=${TASK} data=${DATA_NAME} model=${MODEL} (${HF_MODEL})"
+echo "=== SFT data: ${DS_DIR}/{sft_train,sft_val}__${METHOD}__${SFT_SUFFIX}.json (GEN_MODEL=${GEN_MODEL})"
 
 if wants create_prompts; then
   python -m pipeline create_prompts --task "${TASK}" --method "${METHOD}" --split all \
@@ -112,14 +119,14 @@ if wants create_prompts; then
 fi
 
 if wants sft_generate; then
-  # Writes data/${DATA_NAME}/sft_datasets/{sft_train,sft_val}__no_hint_reference.json, which
-  # train_sft finds by default. generate resumes from an existing output.
+  # generate resumes from an existing output.
   for SPLIT in sft_train sft_val; do
     python -m pipeline generate --task "${TASK}" --method "${METHOD}" --async \
       --model "${GEN_MODEL}" --split "${SPLIT}" \
       --num-samples 8 --sample-strategy random_correct \
       --data-parallel-size "${GPUS}" \
-      --data-name "${DATA_NAME}"
+      --data-name "${DATA_NAME}" \
+      --output "$(method_artifact_path "${DS_DIR}" "${SPLIT}" "${METHOD}" "${SFT_SUFFIX}" .json)"
   done
 fi
 
@@ -131,6 +138,8 @@ if wants train_sft; then
     --experiment-name "${RUN_ID_SFT}" \
     --base-model "${HF_MODEL}" \
     --data-name "${DATA_NAME}" \
+    --dataset "$(method_artifact_path "${DS_DIR}" sft_train "${METHOD}" "${SFT_SUFFIX}" .json)" \
+    --eval-dataset "$(method_artifact_path "${DS_DIR}" sft_val "${METHOD}" "${SFT_SUFFIX}" .json)" \
     ${STRIP_THINK}
 fi
 
@@ -152,7 +161,7 @@ fi
 
 if wants evaluate; then
   python -m pipeline evaluate \
-    --task "${TASK}" \
+     --task "${TASK}" \
     --method "${METHOD}" \
     --run-id "${RUN_ID_RL}" \
     --data-name "${DATA_NAME}" \

@@ -177,7 +177,7 @@ def create_prompts(
         include_assistant_prefix: Whether to include assistant's opening
         num_hints: Number of hints to extract from prefix_hints (0-6). If None, no hint injection.
         data_name: Data directory name (default: task_name)
-        compose_k: Problems per datapoint for composed methods (e.g. baseline_composed)
+        compose_k: Problems per datapoint for composed methods (e.g. no_hint_reference_composed)
         all_hint_levels: Fixed-hint methods (hint_reference, method_a): emit every level
             0..num_hints per problem on every split, written as
             `{split}__{method}__all_levels` so the sampled files stay in place
@@ -195,7 +195,7 @@ def create_prompts(
         method = Method.load(method_name, task_name)
         method.set_compose_k(compose_k)
     elif compose_k is not None:
-        raise ValueError("--compose-k requires a composed --method (e.g. baseline_composed)")
+        raise ValueError("--compose-k requires a composed --method (e.g. no_hint_reference_composed)")
 
     if method is not None and method.composed:
         from pipeline.core.composed import check_composed_task
@@ -606,49 +606,21 @@ def _composed_messages(system_message: str | None, user_content: str,
     return messages
 
 
-def _create_composed_prompts_single(
+def _composed_prompt_records(
     task,
     task_name: str,
-    data_name: str,
-    output_path: Path,
+    method: "Method",
+    groups: list[list[dict]],
     split_name: str,
-    seed: int,
+    *,
+    is_parquet: bool,
     include_assistant_prefix: bool,
     assistant_prefix: str | None,
-    method: "Method",
-) -> Path:
-    """Compose K problems from one partition into each datapoint.
+) -> list[dict]:
+    """Prompt records for fixed groups of K problems (see _create_composed_prompts_single)."""
+    from pipeline.core.composed import build_composed_fields, load_subproblem_template, render_fields
 
-    The partition is only read. Problems are shuffled with `seed` and chunked
-    into disjoint groups of K (sampling without replacement); the remainder of
-    N mod K problems is dropped. ground_truth holds each subpart's own base
-    ground truth, so grading reuses the base task's checker per subpart.
-    Fixed-hint methods (method_ac/e/f_composed) expand each fixed group into every
-    subset of subparts whose full solutions are provided in the prompt, including
-    the empty set. Self-abstention methods use one chain per group instead:
-    hint level L provides subparts 1..L, so a group's K + 1 rows are the whole
-    chain the abstention trainers compare levels across.
-    """
-    from pipeline.core.composed import (
-        build_composed_fields,
-        group_disjoint,
-        load_subproblem_template,
-        render_fields,
-    )
-
-    partition = partition_path(data_name, split_name)
-    if not partition.exists():
-        raise FileNotFoundError(
-            f"No {split_name} partition at {partition}. "
-            f"Run 'python -m pipeline create_partitions --task {task_name}' first."
-        )
-    problems = load_json(partition)
     k = method.compose_k
-    groups = group_disjoint(problems, k, seed)
-    if not groups:
-        raise ValueError(f"{split_name} has {len(problems)} problems, fewer than K={k}")
-
-    is_parquet = str(output_path).endswith(".parquet")
     subproblem_template = load_subproblem_template(task_name, method.template_variant)
     template = method.load_template(task_name, split_name.split("_")[0])
     system_message = getattr(task, "system_message", None)
@@ -696,6 +668,51 @@ def _create_composed_prompts_single(
                     system_message, render_fields(template, fields),
                     assistant_prefix if include_assistant_prefix else None)
             records.append(record)
+    return records
+
+
+def _create_composed_prompts_single(
+    task,
+    task_name: str,
+    data_name: str,
+    output_path: Path,
+    split_name: str,
+    seed: int,
+    include_assistant_prefix: bool,
+    assistant_prefix: str | None,
+    method: "Method",
+) -> Path:
+    """Compose K problems from one partition into each datapoint.
+
+    The partition is only read. Problems are shuffled with `seed` and chunked
+    into disjoint groups of K (sampling without replacement); the remainder of
+    N mod K problems is dropped. ground_truth holds each subpart's own base
+    ground truth, so grading reuses the base task's checker per subpart.
+    Fixed-hint methods (method_ac/e/f_composed) expand each fixed group into every
+    subset of subparts whose full solutions are provided in the prompt, including
+    the empty set. Self-abstention methods use one chain per group instead:
+    hint level L provides subparts 1..L, so a group's K + 1 rows are the whole
+    chain the abstention trainers compare levels across.
+    """
+    from pipeline.core.composed import group_disjoint
+
+    partition = partition_path(data_name, split_name)
+    if not partition.exists():
+        raise FileNotFoundError(
+            f"No {split_name} partition at {partition}. "
+            f"Run 'python -m pipeline create_partitions --task {task_name}' first."
+        )
+    problems = load_json(partition)
+    k = method.compose_k
+    groups = group_disjoint(problems, k, seed)
+    if not groups:
+        raise ValueError(f"{split_name} has {len(problems)} problems, fewer than K={k}")
+
+    is_parquet = str(output_path).endswith(".parquet")
+    records = _composed_prompt_records(
+        task, task_name, method, groups, split_name, is_parquet=is_parquet,
+        include_assistant_prefix=include_assistant_prefix, assistant_prefix=assistant_prefix,
+    )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if is_parquet:
@@ -764,20 +781,23 @@ def stitch_composed_sft(
 
     source_path is a single-problem `generate` output on the same split (e.g.
     --method no_hint_reference --sample-strategy random_correct). Every correct, cleanly
-    formatted trace is matched to its partition problem. Existing create_prompts
-    datapoints are preserved, including their groups, order, and indices. A
-    datapoint is kept only if every subpart has a usable correct no-hint trace.
+    formatted trace is matched to its partition problem. Groups are then formed
+    from the solved problems only, independently of create_prompts: each round
+    shuffles them with `seed + round` and chunks them into disjoint groups of K
+    (the remainder is dropped), and a group already used in an earlier round is
+    skipped. The same traces, K, seed and rounds give every method the same groups.
     Targets are re-graded, so every kept record is correct by construction.
 
     Only methods without subpart requests: a stitched trace never asks for a hint.
-    For fixed-hint methods (e.g. method_ac_composed), hinted subparts acknowledge the prompt's expert
-    solutions instead of repeating unaided reasoning. Unhinted subparts use
-    no-hint reasoning. `rounds` must be 1; `seed` is retained for compatibility
-    but does not change the existing prompt datapoints.
+    For fixed-hint methods (e.g. hint_reference_composed), each group is expanded
+    into every hint subset as in create_prompts; hinted subparts acknowledge the
+    prompt's expert solutions instead of repeating unaided reasoning. Unhinted
+    subparts use no-hint reasoning.
     """
     from pipeline.core.composed import (
         ComposedTask,
         check_composed_task,
+        group_disjoint,
     )
 
     data_name = resolve_data_name(task_name, data_name)
@@ -786,21 +806,10 @@ def stitch_composed_sft(
     method.set_compose_k(compose_k)
     if not method.composed or method.subpart_requests:
         raise ValueError(f"stitch_composed_sft needs a composed method without subpart requests, got {method_name}")
-    if rounds != 1:
-        raise ValueError(f"{method.name} uses fixed prompt datapoints and requires --rounds 1")
+    if rounds < 1:
+        raise ValueError(f"rounds must be >= 1, got {rounds}")
     fixed_hints = method.fixed_hint_levels
     task = get_task(task_name)
-    prompts_path = method.formatted_path(data_name, split_name)
-    try:
-        prompt_records = load_prompts(
-            prompts_path, template=method.load_template(task_name, split_name.split("_")[0]),
-            system_message=getattr(task, "system_message", None),
-        )
-    except FileNotFoundError as exc:
-        raise FileNotFoundError(
-            f"No composed prompts at {prompts_path}. Run create_prompts for "
-            f"{method_name} --compose-k {compose_k} --split {split_name} first."
-        ) from exc
     k = method.compose_k
 
     problems = load_json(partition_path(data_name, split_name))
@@ -842,13 +851,27 @@ def stitch_composed_sft(
     solved = [p for p in problems if p["index"] in traces]
     composed_task = ComposedTask(task)
 
+    groups, group_rounds, seen = [], [], set()
+    for round_index in range(rounds):
+        for group in group_disjoint(solved, k, seed + round_index):
+            key = frozenset(p["index"] for p in group)
+            if key not in seen:
+                seen.add(key)
+                groups.append(group)
+                group_rounds.append(round_index)
+    assistant_prefix = getattr(task, "assistant_prefix", None)
+    include_assistant_prefix = method.abstain != "before_think"
+    prompt_records = _composed_prompt_records(
+        task, task_name, method, groups, split_name, is_parquet=False,
+        include_assistant_prefix=include_assistant_prefix,
+        assistant_prefix=assistant_prefix if include_assistant_prefix else "",
+    )
+    records_per_group = len(prompt_records) // len(groups) if groups else 0
+
     records = []
-    missing_traces = 0
-    for record in prompt_records:
+    for position, record in enumerate(prompt_records):
         indices = record["source_indices"]
-        if any(i not in traces for i in indices):
-            missing_traces += 1
-            continue
+        record["stitch_round"] = group_rounds[position // records_per_group]
         hinted_solutions = {}
         if fixed_hints and record["hinted_subparts"]:
             parts = re.split(r"(?:^|\n\n)Solution to Subpart (\d+):\n", record["hint_sequence"])
@@ -879,9 +902,8 @@ def stitch_composed_sft(
     print(f"{split_name}: {counts['correct']}/{counts['source']} source generations correct; "
           f"dropped {counts['bad_format']} badly formatted, {counts['unmatched']} unmatched, "
           f"{counts['regrade_failed']} failing re-grade")
-    print(f"{len(solved)}/{len(problems)} problems solved; {rounds} round(s) -> "
+    print(f"{len(solved)}/{len(problems)} problems solved; {rounds} round(s) -> {len(groups)} groups -> "
           f"{len(records)} stitched K={k} datapoints saved to {output_path}")
-    print(f"Skipped {missing_traces} fixed prompt datapoints missing correct source traces")
     return output_path
 
 
@@ -1243,7 +1265,7 @@ def create_verification_data(
     output record retains its solver sample so the label stays auditable.
 
     Composed predictors (method_a_composed / method_c_composed, with `compose_k`)
-    read a composed solver's results (solver_method_name=method_ac_composed): each
+    read a composed solver's results (solver_method_name=hint_reference_composed): each
     label is whether every subpart was solved.
     """
     base_method = method_name.removesuffix("_composed")

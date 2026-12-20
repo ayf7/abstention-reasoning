@@ -690,9 +690,9 @@ def main():
         help="Single-problem generate output on that split, e.g. --method no_hint_reference "
              "--num-samples 8 --sample-strategy random_correct")
     p.add_argument("--rounds", type=int, default=1,
-        help="Must be 1: stitching preserves existing create_prompts datapoints without regrouping.")
+        help="Disjoint groupings of the solved problems; round r uses seed + r, repeated groups are skipped")
     p.add_argument("--seed", type=int, default=42,
-        help="Retained for compatibility; existing prompt groups are unchanged")
+        help="Seed for grouping the solved problems (default: 42)")
     p.add_argument("--output",
         help="Output path (default: data/{data_name}/sft_datasets/{split}__{method}__k{K}__stitched.json)")
     p.add_argument("--data-name", help="Data directory name under data/ (default: task name)")

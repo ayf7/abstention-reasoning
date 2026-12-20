@@ -1,7 +1,7 @@
 template_variant: method_a_self_composed
 composed: true
 reward_kwargs:
-  compose_aggregate: min
+  compose_aggregate: mean
 abstain: before_think
 # RL settings live in verl/recipe/methods/method_a_self_v3.py (v1/v2 runs used rl_method: method_a_self).
 rl_method: method_a_self_v3

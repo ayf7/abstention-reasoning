@@ -2,6 +2,6 @@ template_variant: hint_reference_composed
 composed: true
 reward_function: compute_score
 reward_kwargs:
-  compose_aggregate: min
+  compose_aggregate: mean
 # RL loop: verl/recipe/methods/hint_reference.py
 rl_method: hint_reference

@@ -42,13 +42,13 @@ class ComposedPromptsTests(unittest.TestCase):
         partition = self.data_root / "countdown" / "problems" / f"{split}.json"
         save_json(partition, countdown_problems(n))
         before = partition.read_text()
-        output = create_prompts("countdown", method_name="baseline_composed", split_name=split, compose_k=k)
+        output = create_prompts("countdown", method_name="no_hint_reference_composed", split_name=split, compose_k=k)
         self.assertEqual(partition.read_text(), before)
         return output
 
     def test_groups_are_disjoint_and_named_by_k(self):
         output = self.make("eval", 10, 3)
-        self.assertEqual(output.name, "eval__baseline_composed__k3.json")
+        self.assertEqual(output.name, "eval__no_hint_reference_composed__k3.json")
         records = load_json(output)
         self.assertEqual(len(records), 3)
         used = [i for r in records for i in r["source_indices"]]
@@ -59,7 +59,7 @@ class ComposedPromptsTests(unittest.TestCase):
 
     def test_parquet_renders_like_json(self):
         output = self.make("rl_val", 4, 2)
-        method = Method.load("baseline_composed", "countdown")
+        method = Method.load("no_hint_reference_composed", "countdown")
         rendered = load_prompts(output, template=method.load_template("countdown", "rl"))
         self.assertEqual(list(load_parquet_records(output)[0]["primitive"])[-1], "subproblems")
         self.assertNotIn("{subproblems}", rendered[0]["prompt"][0]["content"])
@@ -76,48 +76,74 @@ class ComposedPromptsTests(unittest.TestCase):
         # Countdown's last hint is already the full expression.
         self.assertEqual(list(gt["hint_exprs"]), [f"{i} + 1" for i in gt["source_indices"]])
 
-    def test_stitch_builds_correct_composed_sft_from_single_traces(self):
+    def countdown_source(self, problems, solved, reasoning="Try"):
         task = get_task("countdown")
-        problems = countdown_problems(6)
-        save_json(self.data_root / "countdown" / "problems" / "sft_train.json", problems)
-        prompts_path = create_prompts(
-            "countdown", "baseline_composed", split_name="sft_train", compose_k=2, seed=7)
-        prompts = load_json(prompts_path)
-        prompts = [prompts[2], prompts[1], prompts[0]]
-        save_json(prompts_path, prompts)
-        complete = prompts[1]["source_indices"]
-        solved = [*complete, prompts[0]["source_indices"][0], prompts[2]["source_indices"][0]]
-        source = [
+        return [
             {"index": p["index"], "ground_truth": task.get_ground_truth(p), "correct": True, "token_count": 10,
-             "generation": f" Try {p['index']} + 1.\n</think>\n\n<answer> {p['index']} + 1 </answer>"}
+             "generation": f" {reasoning} {p['index']} + 1.\n</think>\n\n<answer> {p['index']} + 1 </answer>"}
             for p in problems if p["index"] in solved
         ]
-        missing = [p for p in problems if p["index"] not in solved]
+
+    def test_stitch_pairs_only_solved_problems(self):
+        task = get_task("countdown")
+        problems = countdown_problems(9)
+        save_json(self.data_root / "countdown" / "problems" / "sft_train.json", problems)
+        solved = {0, 2, 3, 5, 7}
+        source = self.countdown_source(problems, solved)
         source.extend([
-            {"index": missing[0]["index"], "ground_truth": task.get_ground_truth(missing[0]),
-             "correct": True, "generation": f"Try addition.</think></think><answer>{missing[0]['answer']}</answer>"},
-            {"index": missing[1]["index"], "ground_truth": task.get_ground_truth(missing[1]),
-             "correct": False, "generation": f"Try addition.</think><answer>{missing[1]['answer']}</answer>"},
+            {"index": 1, "ground_truth": task.get_ground_truth(problems[1]),
+             "correct": True, "generation": "Try addition.</think></think><answer>1 + 1</answer>"},
+            {"index": 4, "ground_truth": task.get_ground_truth(problems[4]),
+             "correct": False, "generation": "Try addition.</think><answer>4 + 1</answer>"},
+            {"index": 6, "ground_truth": task.get_ground_truth(problems[6]),
+             "correct": True, "generation": "Wrong.</think><answer>0</answer>"},
         ])
         src = self.data_root / "src.json"
         save_json(src, source)
 
-        before = prompts_path.read_text()
-        output = stitch_composed_sft("countdown", "baseline_composed", 2, "sft_train", src, seed=99)
-        self.assertEqual(output.name, "sft_train__baseline_composed__k2__stitched.json")
+        output = stitch_composed_sft("countdown", "no_hint_reference_composed", 2, "sft_train", src, seed=99)
+        self.assertEqual(output.name, "sft_train__no_hint_reference_composed__k2__stitched.json")
         records = load_json(output)
-        self.assertEqual(prompts_path.read_text(), before)
-        self.assertEqual(len(records), 1)
-        r = records[0]
-        for field in ("index", "prompt", "source_indices", "ground_truth"):
-            self.assertEqual(r[field], prompts[1][field])
-        self.assertTrue(r["correct"])
-        self.assertEqual(r["metadata"]["subpart_correct"], [True, True])
-        self.assertEqual(r["generation"].count("</think>"), 1)
-        a, b = r["source_indices"]
-        self.assertIn(f"Subpart 1: Try {a} + 1.\n\nSubpart 2: Try {b} + 1.", r["generation"])
-        self.assertIn("Subpart 2:", r["prompt"][1]["content"])
-        self.assertEqual(r["token_count"], 20)
+        # Five solved problems make two disjoint pairs; unsolved problems are never used.
+        self.assertEqual(len(records), 2)
+        used = [i for r in records for i in r["source_indices"]]
+        self.assertEqual(len(used), len(set(used)))
+        self.assertLessEqual(set(used), solved)
+        self.assertEqual([r["index"] for r in records], [0, 1])
+        again = load_json(stitch_composed_sft("countdown", "no_hint_reference_composed", 2, "sft_train",
+                                              src, seed=99))
+        self.assertEqual(again, records)
+        for r in records:
+            self.assertTrue(r["correct"])
+            self.assertEqual(r["stitch_round"], 0)
+            self.assertEqual(r["metadata"]["subpart_correct"], [True, True])
+            self.assertEqual(r["generation"].count("</think>"), 1)
+            a, b = r["source_indices"]
+            self.assertIn(f"Subpart 1: Try {a} + 1.\n\nSubpart 2: Try {b} + 1.", r["generation"])
+            user = r["prompt"][1]["content"]
+            self.assertIn(f"{a + 1}", user)
+            self.assertIn("Subpart 2:", user)
+            self.assertEqual(r["prompt"][-1]["role"], "assistant")
+            self.assertEqual(r["token_count"], 20)
+            self.assertEqual(r["ground_truth"]["source_indices"], [a, b])
+
+    def test_stitch_rounds_add_new_groups_only(self):
+        problems = countdown_problems(6)
+        save_json(self.data_root / "countdown" / "problems" / "sft_train.json", problems)
+        src = self.data_root / "src.json"
+        save_json(src, self.countdown_source(problems, {0, 1, 2, 3}))
+        records = load_json(stitch_composed_sft(
+            "countdown", "no_hint_reference_composed", 2, "sft_train", src, rounds=5,
+            output_path=self.data_root / "out.json"))
+        groups = [frozenset(r["source_indices"]) for r in records]
+        self.assertEqual(len(groups), len(set(groups)))
+        self.assertGreater(len(groups), 2)
+        self.assertLessEqual(len(groups), 6)
+        self.assertEqual(sorted({r["stitch_round"] for r in records})[0], 0)
+        self.assertEqual(sum(r["stitch_round"] == 0 for r in records), 2)
+        self.assertEqual(len({r["index"] for r in records}), len(records))
+        with self.assertRaisesRegex(ValueError, "rounds must be >= 1"):
+            stitch_composed_sft("countdown", "no_hint_reference_composed", 2, "sft_train", src, rounds=0)
 
     def test_stitch_rejects_subpart_request_methods(self):
         save_json(self.data_root / "countdown" / "problems" / "sft_train.json", countdown_problems(2))
@@ -135,11 +161,11 @@ class ComposedPromptsTests(unittest.TestCase):
                     save_json(partition, problems)
                     before = partition.read_text()
                     baseline_path = create_prompts(
-                        "countdown", "baseline_composed", split_name=split, compose_k=k)
+                        "countdown", "no_hint_reference_composed", split_name=split, compose_k=k)
                     baseline = (load_parquet_records(baseline_path) if split.startswith("rl")
                                 else load_json(baseline_path))
                     output = create_prompts(
-                        "countdown", "method_ac_composed", split_name=split, compose_k=k)
+                        "countdown", "hint_reference_composed", split_name=split, compose_k=k)
                     records = load_parquet_records(output) if split.startswith("rl") else load_json(output)
                     self.assertEqual(partition.read_text(), before)
                     self.assertEqual(len(records), (7 // k) * 2**k)
@@ -177,8 +203,8 @@ class ComposedPromptsTests(unittest.TestCase):
         ]
         for split in ("sft_train", "rl_train"):
             save_json(self.data_root / "math" / "problems" / f"{split}.json", problems)
-            output = create_prompts("math", "method_ac_composed", split_name=split, compose_k=2)
-            method = Method.load("method_ac_composed", "math")
+            output = create_prompts("math", "hint_reference_composed", split_name=split, compose_k=2)
+            method = Method.load("hint_reference_composed", "math")
             method.set_compose_k(2)
             records = load_prompts(output, template=method.load_template("math", split.split("_")[0]),
                                    system_message=get_task("math").system_message)
@@ -204,13 +230,6 @@ class ComposedPromptsTests(unittest.TestCase):
             for i in (23, 42)
         ]
         save_json(self.data_root / "math" / "problems" / "sft_train.json", problems)
-        prompts_path = create_prompts("math", "method_ac_composed", split_name="sft_train", compose_k=2)
-        prompts = load_json(prompts_path)
-        for prompt in prompts:
-            prompt["hint_sequence"] = prompt["hint_sequence"].replace("New solution", "Saved prompt solution")
-            for message in prompt["prompt"]:
-                message["content"] = message["content"].replace("New solution", "Saved prompt solution")
-        save_json(prompts_path, prompts)
         source = []
         for i, problem in enumerate(problems):
             old_problem = {**problem, "prefix_hints": {"hint_1": "Old hints.", "hint_2": "More hints."}}
@@ -226,97 +245,63 @@ class ComposedPromptsTests(unittest.TestCase):
         })
         src = self.data_root / "baseline.json"
         save_json(src, source)
-        output = stitch_composed_sft("math", "method_ac_composed", 2, "sft_train", src)
+        output = stitch_composed_sft("math", "hint_reference_composed", 2, "sft_train", src)
         records = load_json(output)
         self.assertEqual(len(records), 4)
-        for record, prompt in zip(records, prompts):
-            self.assertEqual(record["prompt"], prompt["prompt"])
-            self.assertEqual(record["ground_truth"], prompt["ground_truth"])
+        self.assertEqual([r["hinted_subparts"] for r in records], [[], [1], [2], [1, 2]])
+        for record in records:
+            user = next(m["content"] for m in record["prompt"] if m["role"] == "user")
             self.assertNotIn("Unrelated reasoning", record["generation"])
             self.assertTrue(record["correct"])
-            for i, index in enumerate(prompt["source_indices"], 1):
-                if i in prompt["hinted_subparts"]:
-                    self.assertIn(
-                        f"For subpart {i}, the expert tells me that the solution is "
-                        f"Saved prompt solution for {index}.\nFinal step for {index}.",
-                        record["generation"],
-                    )
+            for i, index in enumerate(record["source_indices"], 1):
+                if i in record["hinted_subparts"]:
+                    solution = f"New solution for {index}.\nFinal step for {index}."
+                    self.assertIn(f"Solution to Subpart {i}:\n{solution}", user)
+                    self.assertIn(f"For subpart {i}, the expert tells me that the solution is {solution}",
+                                  record["generation"])
                     self.assertNotIn(f"Add one to {index}.", record["generation"])
                 else:
                     self.assertIn(f"Subpart {i}: Add one to {index}.", record["generation"])
             self.assertNotIn("Old hints", record["generation"])
 
-    def test_ac_stitch_consumes_exact_prompt_rows_and_skips_incomplete_groups(self):
-        task = get_task("countdown")
-        problems = countdown_problems(6)
+    def test_ac_stitch_uses_the_no_hint_groups_with_every_hint_subset(self):
+        problems = countdown_problems(8)
         for p in problems:
             p["hint_exprs"] = [p["answer"]]
         save_json(self.data_root / "countdown" / "problems" / "sft_train.json", problems)
-        prompts_path = create_prompts(
-            "countdown", "method_ac_composed", split_name="sft_train", compose_k=2, seed=7)
-        prompts = load_json(prompts_path)
-        # Keep only three subsets of the first group, in a non-default order.
-        prompts = [prompts[3], prompts[1], prompts[0], *prompts[4:]]
-        save_json(prompts_path, prompts)
-        complete = prompts[0]["source_indices"]
-        # Other solved problems belong to different incomplete groups; never regroup them.
-        solved = [*complete, prompts[3]["source_indices"][0], prompts[7]["source_indices"][0]]
-        source = [
-            {"index": i, "ground_truth": task.get_ground_truth(problems[i]),
-             "generation": f"Unaided reasoning for {i}.</think><answer>{i} + 1</answer>",
-             "correct": True, "token_count": 10}
-            for i in solved
-        ]
-        source.append({**source[0], "generation": source[0]["generation"].replace("Unaided", "Other")})
-        missing = next(i for i in range(6) if i not in solved)
-        # A mislabeled correct record must not make an incomplete group eligible.
-        source.append({
-            "index": missing, "ground_truth": task.get_ground_truth(problems[missing]),
-            "generation": "Wrong reasoning.</think><answer>0</answer>", "correct": True,
-        })
         src = self.data_root / "baseline.json"
-        save_json(src, source)
-        before = prompts_path.read_text()
-        output = stitch_composed_sft(
-            "countdown", "method_ac_composed", 2, "sft_train", src, seed=99)
-        records = load_json(output)
-        self.assertEqual(prompts_path.read_text(), before)
-        self.assertEqual(len(records), 3)
-        for record, prompt in zip(records, prompts[:3], strict=True):
-            for field in ("index", "prompt", "source_indices", "ground_truth",
-                          "hint_sequence", "hint_level", "hinted_subparts"):
-                self.assertEqual(record[field], prompt[field])
-            self.assertTrue(record["correct"])
-            self.assertEqual(record["metadata"]["subpart_correct"], [True, True])
-            self.assertEqual(record["token_count"], 20)
-            for i, index in enumerate(complete, 1):
-                if i in prompt["hinted_subparts"]:
-                    self.assertIn(
-                        f"For subpart {i}, the expert tells me that the solution is {index} + 1",
-                        record["generation"],
-                    )
-                    self.assertNotIn(f"Unaided reasoning for {index}.", record["generation"])
-                else:
-                    self.assertIn(f"Subpart {i}: Unaided reasoning for {index}.", record["generation"])
-                self.assertIn(f"<answer_{i}> {index} + 1 </answer_{i}>", record["generation"])
-        self.assertEqual(len({r["generation"] for r in records}), 3)
-        self.assertEqual(len(ComposedTask(task).filter_for_sft(records)), 3)
-
-    def test_stitch_requires_existing_prompts_and_one_round(self):
-        for method in ("baseline_composed", "method_ac_composed"):
-            with self.subTest(method=method):
-                with self.assertRaisesRegex(ValueError, "requires --rounds 1"):
-                    stitch_composed_sft("countdown", method, 2, "sft_train",
-                                       self.data_root / "baseline.json", rounds=2)
-                with self.assertRaisesRegex(FileNotFoundError, "Run create_prompts"):
-                    stitch_composed_sft("countdown", method, 2, "sft_train",
-                                       self.data_root / "baseline.json")
+        save_json(src, self.countdown_source(problems, {0, 1, 3, 4, 6, 7}, reasoning="Unaided reasoning for"))
+        base = load_json(stitch_composed_sft("countdown", "no_hint_reference_composed", 2, "sft_train", src,
+                                             seed=5, output_path=self.data_root / "base.json"))
+        records = load_json(stitch_composed_sft("countdown", "hint_reference_composed", 2, "sft_train", src,
+                                                seed=5, output_path=self.data_root / "ac.json"))
+        self.assertEqual(len(base), 3)
+        self.assertEqual(len(records), 3 * 4)
+        task = get_task("countdown")
+        for group_index, group in enumerate(base):
+            rows = [r for r in records if r["source_index"] == group_index]
+            self.assertEqual([r["hinted_subparts"] for r in rows], [[], [1], [2], [1, 2]])
+            for row in rows:
+                self.assertEqual(row["source_indices"], group["source_indices"])
+                self.assertEqual(row["ground_truth"], group["ground_truth"])
+                self.assertEqual(row["hint_level"], len(row["hinted_subparts"]))
+                self.assertTrue(row["correct"])
+                self.assertEqual(row["token_count"], 20)
+                for i, index in enumerate(row["source_indices"], 1):
+                    if i in row["hinted_subparts"]:
+                        self.assertIn(f"For subpart {i}, the expert tells me that the solution is {index} + 1",
+                                      row["generation"])
+                        self.assertNotIn(f"Unaided reasoning for {index} + 1.", row["generation"])
+                    else:
+                        self.assertIn(f"Subpart {i}: Unaided reasoning for {index} + 1.", row["generation"])
+                    self.assertIn(f"<answer_{i}> {index} + 1 </answer_{i}>", row["generation"])
+        self.assertEqual(len(ComposedTask(task).filter_for_sft(records)), len(records))
 
     def test_requires_k_and_rejects_unsupported_task(self):
         with self.assertRaises(ValueError):
-            create_prompts("countdown", method_name="baseline_composed", split_name="eval")
+            create_prompts("countdown", method_name="no_hint_reference_composed", split_name="eval")
         with self.assertRaises(FileNotFoundError):
-            create_prompts("sql", method_name="baseline_composed", split_name="eval", compose_k=2)
+            create_prompts("sql", method_name="no_hint_reference_composed", split_name="eval", compose_k=2)
 
 
 class ComposedGradingTests(unittest.TestCase):
@@ -339,7 +324,7 @@ class ComposedGradingTests(unittest.TestCase):
                 with patch("pipeline.commands.inference.Generator") as generator:
                     generator.return_value.generate_batched.return_value = [samples]
                     output = evaluate(
-                        "countdown", "test-model", method_name="baseline_composed", compose_k=2,
+                        "countdown", "test-model", method_name="no_hint_reference_composed", compose_k=2,
                         prompts_path=prompts, output_path=root / f"eval{n}.json", num_samples=n,
                     )
                 detail = load_json(output)["details"][0]
@@ -373,7 +358,7 @@ class ComposedGradingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with patch("pipeline.core.method.DATA_ROOT", root):
-                method = Method.load("method_ac_composed", "countdown")
+                method = Method.load("hint_reference_composed", "countdown")
                 method.set_compose_k(2)
                 for split in ("rl_train", "rl_val"):
                     path = method.formatted_path("countdown", split)
@@ -381,7 +366,7 @@ class ComposedGradingTests(unittest.TestCase):
                     path.touch()
                 with patch("subprocess.run", side_effect=LaunchCaptured) as launch, \
                      self.assertRaises(LaunchCaptured):
-                    train_rl("countdown", method_name="method_ac_composed", compose_k=2,
+                    train_rl("countdown", method_name="hint_reference_composed", compose_k=2,
                              run_id="test", base_model=str(root / "base"),
                              output_path=root / "output", wandb=False)
                 command = launch.call_args.args[0]
@@ -389,9 +374,9 @@ class ComposedGradingTests(unittest.TestCase):
                 self.assertIn("+method.name=hint_reference", command)
                 self.assertIn("+method.params.reward_function=compute_score", command)
                 self.assertIn("+custom_reward_function.reward_kwargs.base_reward_name=compute_score", command)
-                self.assertIn("+custom_reward_function.reward_kwargs.compose_aggregate=min", command)
-                self.assertTrue(any("rl_train__method_ac_composed__k2.parquet" in arg for arg in command))
-                self.assertTrue(any("rl_val__method_ac_composed__k2.parquet" in arg for arg in command))
+                self.assertIn("+custom_reward_function.reward_kwargs.compose_aggregate=mean", command)
+                self.assertTrue(any("rl_train__hint_reference_composed__k2.parquet" in arg for arg in command))
+                self.assertTrue(any("rl_val__hint_reference_composed__k2.parquet" in arg for arg in command))
                 self.assertFalse(any("subpart_requests=" in arg for arg in command))
                 self.assertFalse(any("hint_penalty=" in arg for arg in command))
 
@@ -410,10 +395,11 @@ class ComposedRewardTests(unittest.TestCase):
     def test_scores_each_subpart_with_base_scorer(self):
         both = self.score("<answer_1>3 + 1</answer_1>\n<answer_2>5 - 2</answer_2>")
         self.assertEqual((both["score"], both["correct"], both["n_subparts_correct"]), (1.0, True, 2))
-        one = self.score("<answer_1>3 + 1</answer_1>\n<answer_2>5 + 2</answer_2>")
+        one = self.score("<answer_1>3 + 1</answer_1>\n<answer_2>5 + 2</answer_2>", compose_aggregate="min")
         self.assertEqual((one["score"], one["correct"], one["n_subparts_correct"]), (0.1, False, 1))
-        mean = self.score("<answer_1>3 + 1</answer_1>\n<answer_2>5 + 2</answer_2>", compose_aggregate="mean")
+        mean = self.score("<answer_1>3 + 1</answer_1>\n<answer_2>5 + 2</answer_2>")
         self.assertAlmostEqual(mean["score"], 0.55)
+        self.assertFalse(mean["correct"])
         self.assertEqual(sorted(both), sorted(one))
 
     def test_rejects_malformed_answer_blocks(self):
@@ -425,7 +411,7 @@ class ComposedRewardTests(unittest.TestCase):
             self.assertEqual((result["score"], result["malformed"]), (0, True), answers)
 
     def test_hint_penalty_uses_total_hints_after_min(self):
-        kwargs = {"base_reward_name": "compute_score_hint", "nested_request": True}
+        kwargs = {"base_reward_name": "compute_score_hint", "nested_request": True, "compose_aggregate": "min"}
         req = lambda i: f"<request>{i}</request>\n<response>sol</response>\n"
 
         def score(requests, answers="<answer_1>3 + 1</answer_1>\n<answer_2>5 - 2</answer_2>"):

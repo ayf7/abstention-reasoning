@@ -95,14 +95,14 @@ def compute_score(
     extra_info: dict,
     base_reward_path: str = None,
     base_reward_name: str = "compute_score",
-    compose_aggregate: str = "min",
+    compose_aggregate: str = "mean",
     **kwargs,
 ) -> dict:
     """Score a composed rollout by scoring each subpart with the base scorer.
 
-    compose_aggregate: "min" (default) pays full score only when every subpart
-    is correct, matching the all-K correctness used for SFT filtering and eval;
-    "mean" gives partial credit per subpart. Hint costs use the rollout's
+    compose_aggregate: "mean" (default) gives partial credit per subpart;
+    "min" pays full score only when every subpart is correct, matching the
+    all-K correctness used for SFT filtering and eval. Hint costs use the rollout's
     total hint count (see module docstring).
     All remaining kwargs are forwarded to the base scorer.
     """
