@@ -33,6 +33,10 @@
 #                            e.g. hintmix-qwen3-14b (default: hintmix)
 #   THINK_BUDGET=N           train_rl think_budget; evaluation reads the saved training config
 #                            (default: unset, the method's 2048)
+#   MAX_NEW_TOKENS=N         sft_generate budget of GEN_MODEL's own tokens (hints excluded)
+#                            (default: 2048); other values add -t<N> to SFT data/probe names
+#   SFT_MAX_LENGTH=N         train_sft --max-length, prompt + response with hint text
+#                            (default: 4096)
 #   RUN_ID_SFT=ID            SFT run folder and wandb name that train_sft writes and train_rl
 #                            starts from (default: MM_DD-sys_2_continue-<MODEL>, today's date).
 #   RUN_ID_RL=ID             RL run folder and wandb name that train_rl writes and evaluate
@@ -54,7 +58,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/hint_target.sh"
 
-usage() { sed -n '2,50p' "$0" >&2; exit 1; }
+usage() { sed -n '2,54p' "$0" >&2; exit 1; }
 
 TASK=""
 MODEL=""
@@ -72,6 +76,8 @@ HINT_MIX=""
 MAX_HINTS=""
 SFT_DATA_SUFFIX="hintmix"
 THINK_BUDGET=""
+MAX_NEW_TOKENS=2048
+SFT_MAX_LENGTH=4096
 RUN_ID_SFT=""
 RUN_ID_RL=""
 HINT_REF_RUN_ID=""
@@ -102,6 +108,8 @@ for arg in "$@"; do
     MAX_HINTS) MAX_HINTS="${value}" ;;
     SFT_DATA_SUFFIX) SFT_DATA_SUFFIX="${value}" ;;
     THINK_BUDGET) THINK_BUDGET="${value}" ;;
+    MAX_NEW_TOKENS) MAX_NEW_TOKENS="${value}" ;;
+    SFT_MAX_LENGTH) SFT_MAX_LENGTH="${value}" ;;
     RUN_ID_SFT) RUN_ID_SFT="${value}" ;;
     RUN_ID_RL) RUN_ID_RL="${value}" ;;
     HINT_REF_RUN_ID) HINT_REF_RUN_ID="${value}" ;;
@@ -185,8 +193,12 @@ fi
 # The SFT data (probe buckets and hinted traces) comes from GEN_MODEL, so its name carries
 # GEN_MODEL's short name: sft_{train,val}__sys_2_continue__<SFT_DATA_SUFFIX>-<gen>.json.
 # The default lookup expects no suffix, so point train_sft at the suffixed files.
+LEN_TAG=""
+if [[ "${MAX_NEW_TOKENS}" != 2048 ]]; then
+  LEN_TAG="-t${MAX_NEW_TOKENS}"
+fi
 GEN_MODEL_SHORT="${GEN_MODEL##*/}"
-SUFFIX="${SFT_DATA_SUFFIX}-${GEN_MODEL_SHORT,,}"
+SUFFIX="${SFT_DATA_SUFFIX}-${GEN_MODEL_SHORT,,}${LEN_TAG}"
 DS_DIR="data/${DATA_NAME}/sft_datasets"
 
 echo "=== ${METHOD} pipeline: ${PIPELINE} | task=${TASK} data=${DATA_NAME} model=${MODEL} (${HF_MODEL})"
@@ -215,12 +227,13 @@ fi
 
 if wants sft_generate; then
   for SPLIT in sft_train sft_val; do
-    PROBE="data/${DATA_NAME}/.scratch/${SPLIT}__no_hint_reference__probe.json"
+    PROBE="data/${DATA_NAME}/.scratch/${SPLIT}__no_hint_reference__probe${LEN_TAG}.json"
     # generate resumes from existing outputs, so remove them to regenerate from scratch
     rm -f "${PROBE}" "${DS_DIR}/${SPLIT}__${METHOD}__${SUFFIX}.json"
 
     python -m pipeline generate --task "${TASK}" --method no_hint_reference --async \
       --model "${GEN_MODEL}" --split "${SPLIT}" --no-hints --num-samples 8 \
+      --max-new-tokens "${MAX_NEW_TOKENS}" \
       --data-parallel-size "${GPUS}" \
       --data-name "${DATA_NAME}" \
       --output "${PROBE}"
@@ -231,6 +244,7 @@ if wants sft_generate; then
       --model "${GEN_MODEL}" --split "${SPLIT}" --max-hints "${MAX_HINTS}" \
       --hint-schedule "${PROBE}" \
       --hint-mix "${HINT_MIX}" --target-correct-rate 0.5 \
+      --max-new-tokens "${MAX_NEW_TOKENS}" \
       --data-parallel-size "${GPUS}" \
       --output "${DS_DIR}/${SPLIT}__${METHOD}__${SUFFIX}.json" \
       --data-name "${DATA_NAME}"
@@ -247,6 +261,7 @@ if wants train_sft; then
     --data-name "${DATA_NAME}" \
     --dataset "$(method_artifact_path "${DS_DIR}" sft_train "${METHOD}" "${SUFFIX}" .json)" \
     --eval-dataset "$(method_artifact_path "${DS_DIR}" sft_val "${METHOD}" "${SUFFIX}" .json)" \
+    --max-length "${SFT_MAX_LENGTH}" \
     ${STRIP_THINK}
 fi
 

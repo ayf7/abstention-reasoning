@@ -283,6 +283,31 @@ class PipelineLauncherTests(unittest.TestCase):
                 self.assertEqual(sft[sft.index("--dataset") + 1], outputs[0])
                 self.assertEqual(sft[sft.index("--eval-dataset") + 1], outputs[1])
 
+    def test_sys_2_continue_teacher_and_sft_lengths(self):
+        init = "models/math_o3/no_hint_reference_rl/12_01-no_hint_reference-qwen3-4b/model"
+        for extra, tokens, max_length, tag in (
+            ((), "2048", "4096", ""),
+            (("MAX_NEW_TOKENS=4096", "SFT_MAX_LENGTH=8192"), "4096", "8192", "-t4096"),
+        ):
+            with self.subTest(extra=extra):
+                commands = self.launch(
+                    "sys_2_continue", "INIT_RUN_ID=12_01-no_hint_reference-qwen3-4b", *extra,
+                    "PIPELINE=sft_generate,train_sft", existing=(init,), all_commands=True,
+                )
+                gens = [c for c in commands if c[2] == "generate"]
+                self.assertEqual(len(gens), 4)
+                self.assertEqual({g[g.index("--max-new-tokens") + 1] for g in gens}, {tokens})
+                probes = {g[g.index("--output") + 1] for g in gens if "--no-hints" in g}
+                self.assertEqual(probes, {
+                    f"data/math_o3/.scratch/{split}__no_hint_reference__probe{tag}.json"
+                    for split in ("sft_train", "sft_val")
+                })
+                self.assertEqual({g[g.index("--hint-schedule") + 1] for g in gens if "--hint-schedule" in g}, probes)
+                sft = next(c for c in commands if c[2] == "train_sft")
+                self.assertEqual(sft[sft.index("--max-length") + 1], max_length)
+                self.assertEqual(sft[sft.index("--dataset") + 1],
+                                 f"data/math_o3/sft_datasets/sft_train__sys_2_continue__hintmix-qwen3-14b{tag}.json")
+
     def test_sys_2_continue_hint_mix_depends_on_data_name(self):
         for data_name, extra, mix, max_hints in (
             ("math_o2", (), "0:0.4,1:0.3,2:0.3", "2"),
