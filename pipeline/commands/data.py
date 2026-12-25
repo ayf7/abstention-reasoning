@@ -753,23 +753,59 @@ def _single_problem_trace(generation: str) -> tuple[str, str] | None:
     return reasoning, answer
 
 
+_CODE_FENCE_RE = re.compile(r"^```[\w+-]*\n(.*?)\n?```$", re.DOTALL)
+
+
+def _last_boxed(text: str) -> str | None:
+    start = text.rfind("\\boxed{")
+    if start < 0:
+        return None
+    depth, i = 0, start + len("\\boxed")
+    for j in range(i, len(text)):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[i + 1:j].strip() or None
+    return None
+
+
+def expert_solution_answer(task_name: str, solution: str) -> str | None:
+    """The final answer an expert solution in a hint states, as an <answer_i> body:
+    leetcode code without its fence, a countdown expression as is, math's last
+    \\boxed{} (None when the solution boxes nothing)."""
+    solution = solution.strip()
+    if task_name == "math":
+        return _last_boxed(solution)
+    if task_name == "leetcode":
+        match = _CODE_FENCE_RE.match(solution)
+        return match.group(1).strip() if match else solution
+    return solution
+
+
 def stitched_composed_generation(
     traces: list[tuple[str, str]],
-    hinted_solutions: dict[int, str] | None = None,
+    hinted_answers: dict[int, str] | None = None,
 ) -> str:
     """One composed generation from K single-problem (reasoning, answer) traces.
 
     It continues the assistant prefill, so it starts inside the think block:
     each subpart's reasoning under a `Subpart i:` header (the prompt's own
-    labels), one </think>, then the K numbered answer tags.
+    labels), one </think>, then the K numbered answer tags. A hinted subpart
+    only states that it uses the prompt's expert solution, and its answer tag
+    holds that solution's answer instead of the trace's.
     """
-    hinted_solutions = hinted_solutions or {}
+    hinted_answers = hinted_answers or {}
     body = "\n\n".join(
-        f"For subpart {i}, the expert tells me that the solution is {hinted_solutions[i]}"
-        if i in hinted_solutions else f"Subpart {i}: {reasoning}"
+        f"For subpart {i}, an expert has provided the solution which I will use as is."
+        if i in hinted_answers else f"Subpart {i}: {reasoning}"
         for i, (reasoning, _) in enumerate(traces, start=1)
     )
-    answers = "\n".join(f"<answer_{i}> {answer} </answer_{i}>" for i, (_, answer) in enumerate(traces, start=1))
+    answers = "\n".join(
+        f"<answer_{i}> {hinted_answers.get(i, answer)} </answer_{i}>"
+        for i, (_, answer) in enumerate(traces, start=1)
+    )
     return f"\n\n{body}\n</think>\n\n{answers}"
 
 
@@ -797,8 +833,10 @@ def stitch_composed_sft(
 
     Only methods without subpart requests: a stitched trace never asks for a hint.
     For fixed-hint methods (e.g. hint_reference_composed), each group is expanded
-    into every hint subset as in create_prompts; hinted subparts acknowledge the
-    prompt's expert solutions instead of repeating unaided reasoning. Unhinted
+    into every hint subset as in create_prompts; hinted subparts only say they use
+    the prompt's expert solution and answer with that solution's answer (the
+    leetcode code, countdown expression or math \\boxed{}) instead of repeating
+    unaided reasoning. Unhinted
     subparts use no-hint reasoning.
     """
     from pipeline.core.composed import (
@@ -883,11 +921,12 @@ def stitch_composed_sft(
     )
     records_per_group = len(prompt_records) // len(groups) if groups else 0
 
-    generations = []
+    generations, stitch_inputs = [], []
     for position, record in enumerate(prompt_records):
         indices = record["source_indices"]
         record["stitch_round"] = group_rounds[position // records_per_group]
-        hinted_solutions = {}
+        subpart_traces = [traces[i][0] for i in indices]
+        hinted_answers = {}
         if fixed_hints and record["hinted_subparts"]:
             parts = re.split(r"(?:^|\n\n)Solution to Subpart (\d+):\n", record["hint_sequence"])
             hinted_solutions = {
@@ -895,10 +934,34 @@ def stitch_composed_sft(
             }
             if set(hinted_solutions) != set(record["hinted_subparts"]):
                 raise ValueError(f"Prompt {record['index']}: hint_sequence does not match hinted_subparts")
-        generations.append(stitched_composed_generation([traces[i][0] for i in indices], hinted_solutions))
+            # Fall back to the trace's own (graded-correct) answer if the solution states none.
+            hinted_answers = {
+                i: expert_solution_answer(task_name, solution) or subpart_traces[i - 1][1]
+                for i, solution in hinted_solutions.items()
+            }
+        generations.append(stitched_composed_generation(subpart_traces, hinted_answers))
+        stitch_inputs.append((subpart_traces, hinted_answers))
 
-    graded = composed_task.check_correctness_batch(
-        [record["ground_truth"] for record in prompt_records], generations)
+    graded = list(composed_task.check_correctness_batch(
+        [record["ground_truth"] for record in prompt_records], generations))
+    # A hinted subpart whose expert answer the grader rejects (e.g. a math \boxed{}
+    # with extra text) falls back to the trace's own correct answer.
+    retry = {}
+    for n, (ok, metadata) in enumerate(graded):
+        subpart_traces, hinted_answers = stitch_inputs[n]
+        flags = (metadata or {}).get("subpart_correct") or []
+        rejected = {i for i in hinted_answers if i - 1 < len(flags) and not flags[i - 1]}
+        if not ok and rejected:
+            retry[n] = stitched_composed_generation(subpart_traces, {
+                i: subpart_traces[i - 1][1] if i in rejected else answer
+                for i, answer in hinted_answers.items()
+            })
+    if retry:
+        regraded_rows = composed_task.check_correctness_batch(
+            [prompt_records[n]["ground_truth"] for n in retry], list(retry.values()))
+        for (n, generation), result in zip(retry.items(), regraded_rows):
+            if result[0]:
+                generations[n], graded[n] = generation, result
     records = []
     for record, generation, (correct, metadata) in zip(prompt_records, generations, graded):
         if not correct:

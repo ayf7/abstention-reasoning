@@ -1,10 +1,11 @@
 import itertools
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from pipeline.commands.data import create_prompts, stitch_composed_sft
+from pipeline.commands.data import create_prompts, expert_solution_answer, stitch_composed_sft
 from pipeline.core.composed import ComposedTask
 from pipeline.core.io import load_json, load_parquet_records, load_prompts, save_json
 from pipeline.core.method import Method
@@ -272,12 +273,35 @@ class ComposedPromptsTests(unittest.TestCase):
                 if i in record["hinted_subparts"]:
                     solution = f"New solution for {index}.\nFinal step for {index}."
                     self.assertIn(f"Solution to Subpart {i}:\n{solution}", user)
-                    self.assertIn(f"For subpart {i}, the expert tells me that the solution is {solution}",
+                    self.assertIn(f"For subpart {i}, an expert has provided the solution which I will use as is.",
                                   record["generation"])
+                    self.assertNotIn(solution, record["generation"])
                     self.assertNotIn(f"Add one to {index}.", record["generation"])
+                    # No \boxed{} in this solution: the trace's own answer is kept.
+                    self.assertIn(f"<answer_{i}> {index + 1} </answer_{i}>", record["generation"])
                 else:
                     self.assertIn(f"Subpart {i}: Add one to {index}.", record["generation"])
             self.assertNotIn("Old hints", record["generation"])
+
+    def test_hinted_math_answer_is_the_expert_box_unless_the_grader_rejects_it(self):
+        task = get_task("math")
+        boxes = {23: "24", 42: "\\text{bad}"}
+        problems = [
+            {"index": i, "problem": f"Compute {i} + 1.", "answer": str(i + 1), "level": "Level 1",
+             "variant": "Algebra", "prefix_hints": {"hint_1": f"So it is $\\boxed{{{boxes[i]}}}$."}}
+            for i in (23, 42)
+        ]
+        save_json(self.data_root / "math" / "problems" / "sft_train.json", problems)
+        src = self.data_root / "baseline.json"
+        save_json(src, [{"index": i, "ground_truth": task.get_ground_truth(p), "correct": True,
+                         "generation": f"Add one.</think><answer>{p['answer']}.0</answer>"}
+                        for i, p in enumerate(problems)])
+        records = load_json(stitch_composed_sft("math", "hint_reference_composed", 2, "sft_train", src))
+        self.assertEqual(len(records), 4)
+        both = records[-1]
+        self.assertEqual(both["hinted_subparts"], [1, 2])
+        answers = dict(zip(both["source_indices"], re.findall(r"<answer_\d> (.*?) </answer_\d>", both["generation"])))
+        self.assertEqual(answers, {23: "24", 42: "43.0"})
 
     def test_ac_stitch_uses_the_no_hint_groups_with_every_hint_subset(self):
         problems = countdown_problems(8)
@@ -304,7 +328,7 @@ class ComposedPromptsTests(unittest.TestCase):
                 self.assertEqual(row["token_count"], 20)
                 for i, index in enumerate(row["source_indices"], 1):
                     if i in row["hinted_subparts"]:
-                        self.assertIn(f"For subpart {i}, the expert tells me that the solution is {index} + 1",
+                        self.assertIn(f"For subpart {i}, an expert has provided the solution which I will use as is.",
                                       row["generation"])
                         self.assertNotIn(f"Unaided reasoning for {index} + 1.", row["generation"])
                     else:
@@ -342,7 +366,7 @@ class ComposedPromptsTests(unittest.TestCase):
         problems = leetcode_problems(5)
         save_json(self.data_root / "leetcode" / "problems" / "sft_train.json", problems)
         source = [{"index": p["index"], "ground_truth": task.get_ground_truth(p), "correct": True,
-                   "generation": f" Add {p['index']}.\n</think>\n\n<answer>\n{p['gold']}\n</answer>"}
+                   "generation": f" Add {p['index']}.\n</think>\n\n<answer>\n{p['gold']}  # own\n</answer>"}
                   for p in problems]
         src = self.data_root / "src.json"
         save_json(src, source)
@@ -359,7 +383,20 @@ class ComposedPromptsTests(unittest.TestCase):
         # One call re-grades the traces, one grades every subpart of every stitched record.
         self.assertEqual(calls, [5, 2 * 4 * 2])
         hinted = next(r for r in records if r["hinted_subparts"] == [1])
-        self.assertIn("For subpart 1, the expert tells me that the solution is ```python", hinted["generation"])
+        self.assertIn("For subpart 1, an expert has provided the solution which I will use as is.",
+                      hinted["generation"])
+        gold = next(p["gold"] for p in problems if p["index"] == hinted["source_indices"][0])
+        self.assertIn(f"<answer_1> {gold} </answer_1>", hinted["generation"])
+        self.assertIn("# own </answer_2>", hinted["generation"])
+        self.assertNotIn("```", hinted["generation"])
+
+    def test_expert_solution_answer_per_task(self):
+        self.assertEqual(expert_solution_answer("math", "So $x=\\frac{1}{2}$ and $\\boxed{\\frac{1}{2}}$."),
+                         "\\frac{1}{2}")
+        self.assertIsNone(expert_solution_answer("math", "No box here."))
+        self.assertEqual(expert_solution_answer("leetcode", "```python\nclass Solution:\n    pass\n```"),
+                         "class Solution:\n    pass")
+        self.assertEqual(expert_solution_answer("countdown", " (1 + 2) * 3 "), "(1 + 2) * 3")
 
     def test_requires_k_and_rejects_unsupported_task(self):
         with self.assertRaises(ValueError):
