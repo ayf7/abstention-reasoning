@@ -408,6 +408,7 @@ def cmd_annotate_val(args):
         prompts_path=Path(args.prompts) if args.prompts else None,
         output_path=Path(args.output) if args.output else None,
         force=args.force,
+        compose_k=args.compose_k,
     )
 
 
@@ -968,12 +969,16 @@ def main():
     p.add_argument("--threshold", type=float, default=0.5,
                    help="Optimal k is the smallest hint level with reference P(correct) > threshold (default: 0.5)")
     p.add_argument("--ref-num-samples", type=int, default=10, help="Samples per prompt in the reference eval (default: 10)")
-    p.add_argument("--ref-max-new-tokens", type=int, default=2048,
-                   help="Response budget of the reference eval; non-2048 reads rl_val_<N>s_t<tokens>.json (default: 2048)")
+    p.add_argument("--ref-max-new-tokens", type=int, default=None,
+                   help="Response budget of the reference eval (default: 2048, or 2048*K with --compose-k); "
+                   "other budgets read rl_val[_k<K>]_<N>s_t<tokens>.json")
     p.add_argument("--ref-eval", help="Reference eval JSON (default: derived from --ref-run-id and the options above)")
     p.add_argument("--prompts", help="Base prompts (default: data/{data_name}/problems_with_format/rl_val__{method}.parquet)")
     p.add_argument("--output", help="Output parquet (default: rl_val__{method}__ref-{run}[-t{tokens}][-th{threshold}].parquet)")
     p.add_argument("--force", action="store_true", help="Rewrite even if the output is up to date")
+    p.add_argument("--compose-k", type=int,
+                   help="Composed methods: problems per datapoint; targets come from a hint_reference_composed "
+                   "run with the same K")
     p.set_defaults(func=cmd_annotate_val)
 
     p = subparsers.add_parser(

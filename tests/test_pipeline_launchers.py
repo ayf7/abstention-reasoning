@@ -48,6 +48,7 @@ class PipelineLauncherTests(unittest.TestCase):
                 "sys_1_joint": "run_pipeline_sys_1_joint.sh",
                 "no_hint_reference_composed": "run_pipeline_no_hint_reference_composed.sh",
                 "hint_reference_composed": "run_pipeline_hint_reference_composed.sh",
+                "sys_2_continue_composed": "run_pipeline_sys_2_continue_composed.sh",
             }[method]
             values = (
                 task, model, "Qwen/Qwen3-4B-Base",
@@ -711,6 +712,36 @@ class HintTargetLauncherTests(unittest.TestCase):
         self.assertIn("python -m pipeline evaluate", result.stderr)
         self.assertNotIn("-m\n", result.stdout)
 
+    def test_sys_2_continue_composed_annotates_from_composed_reference_only_when_given(self):
+        method = "sys_2_continue_composed"
+        commands = self.launch(method, "PIPELINE=train_rl,evaluate", data_name="math_o2", all_commands=True)
+        self.assertEqual(self.stages(commands), ["train_rl", "evaluate"])
+        self.assertNotIn("--save-hint-pareto", commands[0])
+        self.assertNotIn("--val-prompts", commands[0])
+        self.assertIn("actor_rollout_ref.rollout.val_kwargs.n=1", commands[0])
+        for extra, tokens, tag in (((), "4096", ""), (("HINT_REF_TOKENS=8192",), "8192", "_t8192")):
+            with self.subTest(extra=extra):
+                ref = f"models/math_o2/hint_reference_composed_rl/reference/evals/rl_val_k2_10s{tag}.json"
+                commands = self.launch(
+                    method, "HINT_REF_RUN_ID=reference", *extra, "PIPELINE=train_rl,evaluate",
+                    data_name="math_o2", existing=(ref,), all_commands=True,
+                )
+                self.assertEqual(self.stages(commands), ["annotate_val", "train_rl", "evaluate"])
+                annotate, train = commands[0], commands[1]
+                for flag, value in (("--method", method), ("--compose-k", "2"), ("--ref-run-id", "reference"),
+                                    ("--ref-max-new-tokens", tokens), ("--threshold", "0.5")):
+                    self.assertEqual(annotate[annotate.index(flag) + 1], value)
+                self.assertEqual(train[train.index("--val-prompts") + 1],
+                                 f"annotated:{method}:math_o2:reference:{tokens}:0.5")
+                self.assertIn("--save-hint-pareto", train)
+                self.assertIn("actor_rollout_ref.rollout.val_kwargs.n=4", train)
+        result = self.launch(method, "HINT_REF_RUN_ID=missing", "PIPELINE=train_rl",
+                             data_name="math_o2", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rl_val_k2_10s.json", result.stderr)
+        self.assertIn("--method hint_reference_composed --compose-k 2", result.stderr)
+        self.assertNotIn("-m\n", result.stdout)
+
 
 class EvalAllCheckpointsLauncherTests(unittest.TestCase):
     launch = PipelineLauncherTests.launch
@@ -757,6 +788,18 @@ class EvalAllCheckpointsLauncherTests(unittest.TestCase):
                     "eval_10s__hint_pareto-global_step_60.json": "eval_10s.json",
                     "eval_10s__best_hint_acc.json": "eval_10s__hint_pareto-global_step_40.json",
                 })
+
+    def test_composed_eval_all_ckpts_names_evals_by_k(self):
+        method = "sys_2_continue_composed"
+        run = self.run_dir(method)
+        commands = self.launch(
+            method, "RUN_ID_RL=run", "EVAL_ALL_CKPTS=1", "PIPELINE=evaluate", data_name="math_o2",
+            existing=(f"{run}/best", f"{run}/hint_pareto/global_step_20"), all_commands=True,
+        )
+        self.assertEqual([c[c.index("--model") + 1] for c in commands], ["rl", f"{run}/hint_pareto/global_step_20"])
+        self.assertEqual(commands[1][commands[1].index("--output") + 1],
+                         f"{run}/evals/eval_k2_10s__hint_pareto-global_step_20.json")
+        self.assertEqual(commands[1][commands[1].index("--compose-k") + 1], "2")
 
     def test_abstainers_chain_every_extra_eval_when_enabled(self):
         for method in ("sys_2_rollback", "sys_1_joint"):

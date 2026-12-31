@@ -160,6 +160,22 @@ class LeetCodeAbstainRewardTests(unittest.TestCase):
             self.assertEqual((got["malformed"], got["num_hints"]), (0.0, 2.0))
             self.assertAlmostEqual(got["score"], want)
 
+    def test_exhausted_requests_count_as_hints_as_in_math(self):
+        reward = load_module("verl/recipe/leetcode/reward_function.py", "leetcode_reward_exhausted")
+        math = load_module("verl/recipe/math/reward_function.py", "math_reward_exhausted")
+        reward.verify_batch = lambda gts, codes: [{"verdict": "PASS", "error": None} for _ in codes]
+        body = ("<request></request>\n<response>h</response>\n"
+                "<request></request>\n<response>No more hints available.</response>\n")
+        kw = {"hint_penalty": 0.1, "exhausted_penalty": 0.2}
+        got = reward.compute_score_hint(
+            ["leetcode"], ["<think>\nplan\n" + body + "done\n</think>\n<answer>\n```python\nx = 1\n```\n</answer>"],
+            [{"tests": []}], **kw)[0]
+        want = math.compute_score_hint("math", f"x\n{body}y\n</think>\n<answer>4</answer>", {"answer": "4"}, {},
+                                       nested_request=True, **kw)
+        self.assertEqual((got["num_hints"], got["num_exhausted"]), (want["num_hints"], want["num_exhausted"]))
+        self.assertEqual(got["num_hints"], 2.0)
+        self.assertAlmostEqual(got["score"], want["score"])
+
 
 class RlMethodsTests(unittest.TestCase):
     def test_params_read_without_importing_the_registry(self):

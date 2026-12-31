@@ -45,6 +45,17 @@
 #   RUN_ID_RL=ID             RL run folder and wandb name that train_rl writes and evaluate reads
 #                            (default: MM_DD-sys_2_continue_composed-<MODEL>-k<K>-<shape>-p<HINT_PENALTY>
 #                            -a<ALPHA>_b<BASE>-<COMPOSE_AGGREGATE>, today's date)
+#   HINT_REF_RUN_ID=ID       opt-in: before train_rl, annotate rl_val with per-pair hint targets from
+#                            this hint_reference_composed RL run under models/<DATA_NAME>/ (default:
+#                            unset, no annotation) and validate on it with 4 samples, keeping the
+#                            accuracy vs. hint-distance Pareto front as hint_pareto/ and best_hint_acc/
+#                            beside best/. A pair's target is the fewest hints, on the best subparts,
+#                            with which the reference solves all K (pipeline/core/hint_targets.py).
+#   HINT_REF_TOKENS=N        response budget of that eval: 2048*K reads evals/rl_val_k<K>_10s.json,
+#                            others evals/rl_val_k<K>_10s_t<N>.json (default: 2048*K)
+#   HINT_REF_THRESHOLD=X     optimal hint count = smallest k with reference P(all K correct) > X (default: 0.5)
+#   EVAL_ALL_CKPTS=0|1       evaluate also runs on every other stored checkpoint (hint_pareto/global_step_N,
+#                            best_hint_acc, last) into evals/<EVAL_SPLIT>_k<K>_10s__<label>.json (default: 0)
 # RL lengths come from the method (verl/recipe/methods/sys_2_continue.py): think_budget
 # 2048*K of the model's own tokens, response (2048 + 2048 hint text)*K; evaluate reads them
 # from the saved training config.
@@ -53,8 +64,9 @@
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/method_paths.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/hint_target.sh"
 
-usage() { sed -n '2,52p' "$0" >&2; exit 1; }
+usage() { sed -n '2,63p' "$0" >&2; exit 1; }
 
 TASK=""
 MODEL=""
@@ -76,6 +88,10 @@ ALPHA=1
 BASE=0
 TOTAL_STEPS=400
 EVAL_SPLIT=eval
+HINT_REF_RUN_ID=""
+HINT_REF_TOKENS=""
+HINT_REF_THRESHOLD=0.5
+EVAL_ALL_CKPTS=0
 RUN_ID_SFT=""
 RUN_ID_RL=""
 for arg in "$@"; do
@@ -106,6 +122,10 @@ for arg in "$@"; do
     BASE) BASE="${value}" ;;
     TOTAL_STEPS) TOTAL_STEPS="${value}" ;;
     EVAL_SPLIT) EVAL_SPLIT="${value}" ;;
+    HINT_REF_RUN_ID) HINT_REF_RUN_ID="${value}" ;;
+    HINT_REF_TOKENS) HINT_REF_TOKENS="${value}" ;;
+    HINT_REF_THRESHOLD) HINT_REF_THRESHOLD="${value}" ;;
+    EVAL_ALL_CKPTS) EVAL_ALL_CKPTS="${value}" ;;
     RUN_ID_SFT) RUN_ID_SFT="${value}" ;;
     RUN_ID_RL) RUN_ID_RL="${value}" ;;
     *) echo "Unknown option: ${arg}" >&2; usage ;;
@@ -151,6 +171,7 @@ if [[ -z "${HINT_MIX}" ]]; then
 fi
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-$((2048 * COMPOSE_K))}"
 MAX_PROMPT_LENGTH=$((2048 * COMPOSE_K))
+HINT_REF_TOKENS="${HINT_REF_TOKENS:-$((2048 * COMPOSE_K))}"
 
 STRIP_THINK=""
 if [[ "${MODEL,,}" == *qwen3* ]]; then
@@ -166,6 +187,11 @@ SFT_DESC="k${COMPOSE_K}__hintmix-${GEN}"
 DS_DIR="data/${DATA_NAME}/sft_datasets"
 echo "=== ${METHOD} pipeline: ${PIPELINE} | task=${TASK} data=${DATA_NAME} model=${MODEL} (${HF_MODEL}) k=${COMPOSE_K}"
 echo "=== SFT data: ${DS_DIR}/{sft_train,sft_val}__${METHOD}__${SFT_DESC}.json (GEN_MODEL=${GEN_MODEL})"
+
+if wants train_rl && [[ -n "${HINT_REF_RUN_ID}" ]]; then
+  hint_ref_require "${TASK}" "${DATA_NAME}" "${HINT_REF_RUN_ID}" "${HINT_REF_TOKENS}" "${COMPOSE_K}"
+  echo "=== hint targets: $(hint_ref_eval_path "${DATA_NAME}" "${HINT_REF_RUN_ID}" "${HINT_REF_TOKENS}" "${COMPOSE_K}") (threshold ${HINT_REF_THRESHOLD})"
+fi
 
 if wants train_sft; then
   if [[ -z "${INIT_RUN_ID}" ]]; then
@@ -227,6 +253,10 @@ if wants train_sft; then
 fi
 
 if wants train_rl; then
+  if [[ -n "${HINT_REF_RUN_ID}" ]]; then
+    hint_ref_train_args "${TASK}" "${METHOD}" "${DATA_NAME}" "${HINT_REF_RUN_ID}" "${HINT_REF_TOKENS}" \
+      "${HINT_REF_THRESHOLD}" "${COMPOSE_K}"
+  fi
   python -m pipeline train_rl \
     --task "${TASK}" \
     --method "${METHOD}" \
@@ -246,9 +276,10 @@ if wants train_rl; then
     --override trainer.val_before_train=True \
     --override actor_rollout_ref.rollout.val_kwargs.do_sample=True \
                actor_rollout_ref.rollout.val_kwargs.temperature=1 \
-               actor_rollout_ref.rollout.val_kwargs.n=1 \
+               actor_rollout_ref.rollout.val_kwargs.n="${HINT_REF_VAL_N}" \
                data.filter_overlong_prompts=True \
-               data.filter_overlong_prompts_workers=8
+               data.filter_overlong_prompts_workers=8 \
+    "${HINT_REF_TRAIN_ARGS[@]}"
 fi
 
 if wants evaluate; then
@@ -263,4 +294,10 @@ if wants evaluate; then
     --async \
     --num-samples 10 \
     --split "${EVAL_SPLIT}"
+  if [[ "${EVAL_ALL_CKPTS}" == 1 ]]; then
+    EVAL_MODEL="$(method_model_path "${DATA_NAME}" "${METHOD}" rl "${RUN_ID_RL}")"
+    eval_extra_checkpoints "${EVAL_MODEL%/model}" "${EVAL_SPLIT}_k${COMPOSE_K}_10s" \
+      --task "${TASK}" --method "${METHOD}" --compose-k "${COMPOSE_K}" --run-id "${RUN_ID_RL}" \
+      --data-name "${DATA_NAME}" --data-parallel-size "${GPUS}" --async --num-samples 10 --split "${EVAL_SPLIT}"
+  fi
 fi

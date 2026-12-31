@@ -59,6 +59,67 @@ class HintTargetTests(unittest.TestCase):
                 reference_success_rates(results)
 
 
+def composed_results(groups, n=4):
+    """groups: {group: (source_indices, {hinted subset: n_correct})}, K=2."""
+    details = []
+    for group, (sources, correct) in groups.items():
+        for subset, c in correct.items():
+            details.append({"index": len(details), "source_index": group, "hint_level": len(subset),
+                            "hinted_subparts": list(subset), "source_indices": list(sources),
+                            "n_samples": n, "n_correct": c})
+    return {"config": {"num_samples": 10, "max_new_tokens": 4096}, "details": details}
+
+
+class ComposedHintTargetTests(unittest.TestCase):
+    def test_level_uses_best_subset_and_single_rows_are_unaffected(self):
+        results = composed_results({0: ([5, 9], {(): 1, (1,): 1, (2,): 3, (1, 2): 4}),
+                                    1: ([2, 7], {(): 3, (1,): 4, (2,): 4, (1, 2): 4})})
+        rates = reference_success_rates(results)
+        self.assertEqual(rates, {0: (0.25, 0.75, 1.0), 1: (0.75, 1.0, 1.0)})
+        self.assertEqual({s: t.optimal_k for s, t in build_hint_targets(results).items()}, {0: 1, 1: 0})
+
+    def test_rejects_missing_duplicate_or_mixed_subsets(self):
+        full = {(): 1, (1,): 1, (2,): 3, (1, 2): 4}
+        missing = composed_results({0: ([5, 9], {k: v for k, v in full.items() if k != (2,)})})
+        duplicate = composed_results({0: ([5, 9], full)})
+        duplicate["details"].append(dict(duplicate["details"][1], index=99))
+        mixed = composed_results({0: ([5, 9], full)})
+        del mixed["details"][0]["hinted_subparts"]
+        for results in (missing, duplicate, mixed):
+            with self.subTest(results=results), self.assertRaises(ValueError):
+                reference_success_rates(results)
+
+
+class ComposedAnnotateValTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.eval_path = self.root / "rl_val_k2_10s.json"
+        self.eval_path.write_text(json.dumps(composed_results({
+            0: ([5, 9], {(): 1, (1,): 1, (2,): 3, (1, 2): 4}),
+            1: ([2, 7], {(): 3, (1,): 4, (2,): 4, (1, 2): 4}),
+        })))
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def annotate(self, groups):
+        prompts = self.root / "rl_val.parquet"
+        pq.write_table(pa.table({"index": list(range(len(groups))), "source_indices": groups}), prompts)
+        return annotate_val("math", "sys_2_continue_composed", "ref", data_name="math_o2", compose_k=2,
+                            ref_eval_path=self.eval_path, prompts_path=prompts,
+                            output_path=self.root / "out.parquet", force=True)
+
+    def test_targets_per_group(self):
+        table = pq.read_table(self.annotate([[5, 9], [2, 7]]))
+        self.assertEqual(table.column("ref_optimal_k").to_pylist(), [1, 0])
+        self.assertEqual(json.loads(table.schema.metadata[METADATA_KEY])["compose_k"], 2)
+
+    def test_rejects_groups_composed_differently_from_the_reference(self):
+        with self.assertRaisesRegex(ValueError, "different seeds"):
+            self.annotate([[9, 5], [2, 7]])
+
+
 class AnnotateValTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

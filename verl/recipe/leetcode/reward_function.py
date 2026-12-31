@@ -166,7 +166,8 @@ def compute_score_hint(
 ):
     """A pass scores 1 - hint_cost(hints used) (shape/alpha/base as in the math recipe),
     clamped at 0; anything else keeps its compute_score score. Then exhausted requests are
-    charged as in math."""
+    charged as in math. num_hints counts every request served, exhausted ones included, as
+    in the math and countdown recipes and in evaluation."""
     kwargs["nested_request"] = True
     scores = compute_score(data_sources, solution_strs, ground_truths, extra_infos, uids, format_score, **kwargs)
     for s, sc in zip(solution_strs, scores):
@@ -180,7 +181,7 @@ def compute_score_hint(
         sc.update(
             score=max(score - exhausted_penalty * exhausted, 0.0),
             score_wo_hint_penalty=sc["score"],
-            num_hints=float(used),
+            num_hints=float(len(responses)),
             num_exhausted=float(exhausted),
         )
     return scores
