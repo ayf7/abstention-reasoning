@@ -30,9 +30,16 @@ pipeline package.
 """
 
 import importlib.util
+import re
 from pathlib import Path
 
 ABSTAIN_TAG = "<abstain>"
+# Composed abstention that names a subpart (sys_1_joint_composed): the response is only
+# <request>i</request>, asking for subpart i's solution. This marker is the method's
+# abstain_tag; the real tag carries a number. The subpart must exist and must not be
+# solved in the prompt already (ground_truth num_subparts / hinted_subparts).
+SUBPART_ABSTAIN_TAG = "<request>i</request>"
+_SUBPART_ABSTAIN = re.compile(r"\s*<request>(\d+)</request>\s*")
 
 # Which abstain_position values each method's abstain_position_allowed accepts.
 # The response excludes the assistant prefix, which opens <think> for mid_think and
@@ -48,7 +55,7 @@ _BASE_CACHE: dict = {}
 
 def abstain_position(response: str, tag: str = ABSTAIN_TAG) -> str | None:
     """Where the response's first `tag` sits: at_start, mid_think or after_think (None: none)."""
-    i = response.find(tag)
+    i = response.find("<request>" if tag == SUBPART_ABSTAIN_TAG else tag)
     if i < 0:
         return None
     head = response[:i]
@@ -59,21 +66,42 @@ def abstain_position(response: str, tag: str = ABSTAIN_TAG) -> str | None:
 
 def base_response(response: str, position: str, tag: str) -> str:
     """The sys_1_joint response opens its own thinking; base scorers assume it is already open."""
-    if position == "before_think" and tag == "<request></request>":
+    if position == "before_think" and tag in ("<request></request>", SUBPART_ABSTAIN_TAG):
         return response.lstrip().removeprefix("<think>")
     return response
 
 
+def requested_subpart(response: str, num_subparts: int, hinted_subparts) -> int:
+    """The subpart a whole-response <request>i</request> validly asks for, else 0."""
+    match = _SUBPART_ABSTAIN.fullmatch(response)
+    if match is None:
+        return 0
+    i = int(match.group(1))
+    return i if 1 <= i <= int(num_subparts) and i not in {int(h) for h in hinted_subparts} else 0
+
+
 def apply_abstain(result: dict, response: str, abstain_position_allowed: str, abstain_score: float,
-                  abstain_tag: str = ABSTAIN_TAG) -> dict:
-    """Overwrite a base result for a response that abstains (allowed: abstain_score; misplaced: 0)."""
+                  abstain_tag: str = ABSTAIN_TAG, num_subparts: int | None = None,
+                  hinted_subparts=None) -> dict:
+    """Overwrite a base result for a response that abstains (allowed: abstain_score; misplaced: 0).
+
+    With SUBPART_ABSTAIN_TAG, num_subparts and hinted_subparts (the prompt's solved subparts) are
+    required, and result["requested_subpart"] is the subpart validly asked for (0: none)."""
     if abstain_position_allowed not in ALLOWED:
         raise ValueError(f"abstain_position_allowed must be one of {sorted(ALLOWED)}, "
                          f"not {abstain_position_allowed!r}")
     where = abstain_position(response, abstain_tag)
     allowed = where in ALLOWED[abstain_position_allowed]
-    before_request = abstain_position_allowed == "before_think" and abstain_tag == "<request></request>"
-    if before_request:
+    subpart_tag = abstain_tag == SUBPART_ABSTAIN_TAG
+    before_request = abstain_position_allowed == "before_think" and abstain_tag in (
+        "<request></request>", SUBPART_ABSTAIN_TAG)
+    if subpart_tag:
+        if num_subparts is None or hinted_subparts is None:
+            raise ValueError(f"{SUBPART_ABSTAIN_TAG} needs num_subparts and hinted_subparts")
+        subpart = requested_subpart(response, num_subparts, hinted_subparts)
+        allowed = allowed and subpart > 0
+        result["requested_subpart"] = float(subpart if allowed else 0)
+    elif before_request:
         allowed = allowed and response.strip() == abstain_tag
     misplaced = where is not None and not allowed
     missing_think = before_request and where is None and not response.lstrip().startswith("<think>")
@@ -134,7 +162,16 @@ def compute_score_abstain(
     text = base_response(solution_str, abstain_position_allowed, abstain_tag)
     result = _call_base(abstain_base_path, abstain_base_name, data_source, text, ground_truth,
                         extra_info, kwargs)
-    return apply_abstain(result, solution_str, abstain_position_allowed, abstain_score, abstain_tag)
+    return apply_abstain(result, solution_str, abstain_position_allowed, abstain_score, abstain_tag,
+                         **subpart_fields(ground_truth, abstain_tag))
+
+
+def subpart_fields(ground_truth, abstain_tag: str) -> dict:
+    """apply_abstain's num_subparts/hinted_subparts from a composed ground truth (SUBPART_ABSTAIN_TAG only)."""
+    if abstain_tag != SUBPART_ABSTAIN_TAG:
+        return {}
+    return {"num_subparts": int(ground_truth["num_subparts"]),
+            "hinted_subparts": [int(h) for h in ground_truth["hinted_subparts"]]}
 
 
 _ABSTAIN_KWARGS = ("abstain_base_path", "abstain_base_name", "abstain_position_allowed", "abstain_score",

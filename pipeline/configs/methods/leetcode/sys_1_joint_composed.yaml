@@ -1,0 +1,17 @@
+# sys_1_joint_composed: sys_1_joint over K problems per datapoint (hint_reference_composed prompts).
+# Before thinking the model either answers (<think> ... </think> then <answer_1>..<answer_K>) or
+# abstains with ONLY <request>i</request>, asking for the complete solution of one unsolved subpart i.
+# Prompts cover every set of already-solved subparts; evaluation chains them by the requested i.
+# abstain_tag is a marker for <request>i</request> (SUBPART_ABSTAIN_TAG, verl/recipe/shared/abstain_reward.py).
+template_variant: sys_1_joint_composed
+composed: true
+abstain: before_think
+abstain_tag: "<request>i</request>"
+reward_kwargs:
+  compose_aggregate: mean
+rl_method: sys_1_joint
+rl_params:
+  max_prompt_length: 4096
+  max_response_length: 4096
+  abstain_position_allowed: before_think
+  abstain_score: 0.5

@@ -76,6 +76,8 @@ VALID_REQUEST = "<request></request>"
 _VALID_REQUEST_RE = re.compile(re.escape(VALID_REQUEST))
 # Composed hint methods name the subpart: <request>i</request>, 1 <= i <= K.
 _SUBPART_REQUEST_RE = re.compile(r"<request>(\d+)</request>")
+# abstain_tag marker for abstaining with a subpart request (sys_1_joint_composed); stops at </request>.
+SUBPART_ABSTAIN_TAG = "<request>i</request>"
 _ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
 _LEADING_THINK_RE = re.compile(r"^\s*<think>")
 
@@ -358,6 +360,11 @@ class HintLoop:
             return False
 
         if self.config.abstain_tag and self.config.abstain_tag in text:
+            st.completed = True
+            return False
+        # sys_1_joint_composed abstains with <request>i</request> (the marker stands for any i);
+        # the reward checks i, so the rollout just ends at the request.
+        if self.config.abstain_tag == SUBPART_ABSTAIN_TAG and "</request>" in text:
             st.completed = True
             return False
 

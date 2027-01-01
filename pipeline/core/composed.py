@@ -35,6 +35,23 @@ def _load_recipe(name: str):
 
 _reward = _load_recipe("composed_reward")
 _grammar = _load_recipe("nested_grammar")
+_abstain = _load_recipe("abstain_reward")
+
+# sys_1_joint_composed's abstain_tag: a marker for abstaining, before thinking, with the
+# whole response <request>i</request> (subpart i's solution; verl/recipe/shared/abstain_reward.py).
+SUBPART_ABSTAIN_TAG = _abstain.SUBPART_ABSTAIN_TAG
+_SUBPART_ABSTAIN = re.compile(r"\s*<request>(\d+)</request>\s*")
+
+
+def subpart_abstain(method) -> bool:
+    """True for a composed method that abstains by requesting a subpart (sys_1_joint_composed)."""
+    return bool(getattr(method, "composed", False)) and getattr(method, "abstain_tag", None) == SUBPART_ABSTAIN_TAG
+
+
+def requested_subpart(generation: str) -> int | None:
+    """i when the whole generation is <request>i</request>, else None (no range check)."""
+    match = _SUBPART_ABSTAIN.fullmatch(generation or "")
+    return int(match.group(1)) if match else None
 
 
 def composed_hint_malformed(generation: str, k: int) -> str | None:

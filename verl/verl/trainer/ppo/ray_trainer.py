@@ -917,7 +917,12 @@ class RayPPOTrainer:
         records["problem_ids"].extend(int(x) for x in fields["ref_problem_id"])
         records["target_k"].extend(int(x) for x in fields["ref_optimal_k"])
         records["correct"].extend(bool(x) for x in reward_extra_info["correct"])
-        if "hint_level" in fields:
+        if "hinted_subparts" in fields and len(reward_extra_info.get("requested_subpart", [])) == n:
+            # Abstaining names a subpart (sys_1_joint_composed): chain over solved subpart sets.
+            records["hinted_subparts"].extend(tuple(int(i) for i in x) for x in fields["hinted_subparts"])
+            records["requested_subpart"].extend(int(x) for x in reward_extra_info["requested_subpart"])
+            records["abstained"].extend(float(x) for x in reward_extra_info["abstained"])
+        elif "hint_level" in fields:
             records["hint_level"].extend(int(x) for x in fields["hint_level"])
             records["abstained"].extend(float(x) for x in reward_extra_info["abstained"])
         else:

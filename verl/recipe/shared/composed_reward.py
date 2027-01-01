@@ -209,6 +209,38 @@ def compute_score_batch(
     return out
 
 
+def _abstain_module():
+    if "abstain" not in _BASE_CACHE:
+        path = Path(__file__).resolve().with_name("abstain_reward.py")
+        spec = importlib.util.spec_from_file_location("composed_abstain_reward", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _BASE_CACHE["abstain"] = module
+    return _BASE_CACHE["abstain"]
+
+
+def compute_score_abstain(
+    data_sources,
+    solution_strs,
+    ground_truths,
+    extra_infos=None,
+    abstain_position_allowed: str = "before_think",
+    abstain_score: float = 0.5,
+    abstain_tag: str = "<abstain>",
+    **kwargs,
+) -> list[dict]:
+    """compute_score_batch plus abstention (abstain_reward.apply_abstain) for batch-scored tasks
+    (LeetCode), e.g. sys_1_joint_composed's whole-response <request>i</request>."""
+    abstain = _abstain_module()
+    texts = [abstain.base_response(s, abstain_position_allowed, abstain_tag) for s in solution_strs]
+    results = compute_score_batch(data_sources, texts, ground_truths, extra_infos, **kwargs)
+    for result, response, gt in zip(results, solution_strs, ground_truths):
+        abstain.apply_abstain(result, response, abstain_position_allowed, abstain_score, abstain_tag,
+                              **abstain.subpart_fields(gt, abstain_tag))
+        result["correct"] = float(result["correct"])
+    return results
+
+
 def _as_dict(result) -> dict:
     return dict(result) if isinstance(result, dict) else {"score": float(result)}
 

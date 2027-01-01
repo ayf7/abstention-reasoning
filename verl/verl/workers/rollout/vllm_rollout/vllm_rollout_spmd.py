@@ -264,8 +264,12 @@ class vLLMRollout(BaseRollout):
         if custom_stop and isinstance(custom_stop, str):
             stop = custom_stop.split(",")
         else:
-            # A method abstaining with its own tag (sys_2_rollback: <request></request>) stops there.
-            stop = ["</answer>", config.get("abstain_tag", None) or "<abstain>"]
+            # A method abstaining with its own tag (sys_2_rollback: <request></request>) stops there;
+            # sys_1_joint_composed's <request>i</request> marker stops at </request>.
+            abstain_stop = config.get("abstain_tag", None) or "<abstain>"
+            if abstain_stop == "<request>i</request>":
+                abstain_stop = "</request>"
+            stop = ["</answer>", abstain_stop]
 
         kwargs = dict(
                 n=1,

@@ -625,17 +625,20 @@ def _composed_prompt_records(
     assistant_prefix: str | None,
 ) -> list[dict]:
     """Prompt records for fixed groups of K problems (see _create_composed_prompts_single)."""
-    from pipeline.core.composed import build_composed_fields, load_subproblem_template, render_fields
+    from pipeline.core.composed import (
+        build_composed_fields, load_subproblem_template, render_fields, subpart_abstain)
 
     k = method.compose_k
     subproblem_template = load_subproblem_template(task_name, method.template_variant)
     template = method.load_template(task_name, split_name.split("_")[0])
     system_message = getattr(task, "system_message", None)
     fixed_hints = method.fixed_hint_levels
+    # sys_1_joint_composed requests any unsolved subpart, so every solved set is a prompt.
+    by_subpart = subpart_abstain(method)
 
     records = []
     for group_index, group in enumerate(groups):
-        if method.abstain is not None:
+        if method.abstain is not None and not by_subpart:
             subsets = [tuple(range(1, n + 1)) for n in range(k + 1)]
         elif fixed_hints:
             subsets = itertools.chain.from_iterable(
@@ -661,6 +664,9 @@ def _composed_prompt_records(
                     hint_sequence=hint_sequence,
                 )
             ground_truth = record["ground_truth"]
+            if by_subpart:
+                # The reward needs the solved subparts to check which requests are valid.
+                ground_truth = record["ground_truth"] = {**ground_truth, "hinted_subparts": list(subset)}
             if is_parquet:
                 # verl renders `primitive` into rl.txt at train time.
                 record.update({

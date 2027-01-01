@@ -556,6 +556,9 @@ def _abstain_stop(method) -> str | None:
     """A method's own abstain tag, which must end a generation (None for the default <abstain>)."""
     if method is None or method.abstain is None or method.abstain_tag == ABSTAIN_TAG:
         return None
+    from pipeline.core.composed import SUBPART_ABSTAIN_TAG
+    if method.abstain_tag == SUBPART_ABSTAIN_TAG:
+        return "</request>"  # the marker stands for <request>i</request>
     return method.abstain_tag
 
 

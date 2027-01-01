@@ -408,6 +408,7 @@ def train_sft(
     def format_examples(examples: list[dict]) -> list[dict]:
         formatted = []
         if mask_abstained:
+            from pipeline.core.composed import SUBPART_ABSTAIN_TAG
             from pipeline.core.utils import tokenize_with_abstain_mask
 
             prompt_bit = 0 if completion_only_loss else 1
@@ -424,8 +425,10 @@ def train_sft(
                 completion = assistant_prefix + ex["generation"]
                 prompt_tokens = tokenizer.encode(prompt, add_special_tokens=False)
                 if ex.get("abstained", False):
+                    # The <request>i</request> marker stands for the subpart the record requests.
+                    tag = (completion.strip() if abstain_tag == SUBPART_ABSTAIN_TAG else abstain_tag)
                     completion_tokens, mask = tokenize_with_abstain_mask(
-                        completion, tokenizer, abstain_tag, train_attempt=train_abstain_attempt)
+                        completion, tokenizer, tag, train_attempt=train_abstain_attempt)
                 else:
                     # EOS as TRL appends to plain completions; <abstain> is a stop string instead.
                     completion_tokens = tokenizer.encode(completion, add_special_tokens=False)

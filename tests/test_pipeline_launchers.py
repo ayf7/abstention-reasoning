@@ -46,6 +46,7 @@ class PipelineLauncherTests(unittest.TestCase):
                 "sys_2_continue": "run_pipeline_sys_2_continue.sh",
                 "sys_2_rollback": "run_pipeline_sys_2_rollback.sh",
                 "sys_1_joint": "run_pipeline_sys_1_joint.sh",
+                "sys_1_joint_composed": "run_pipeline_sys_1_joint_composed.sh",
                 "no_hint_reference_composed": "run_pipeline_no_hint_reference_composed.sh",
                 "hint_reference_composed": "run_pipeline_hint_reference_composed.sh",
                 "sys_2_continue_composed": "run_pipeline_sys_2_continue_composed.sh",
@@ -613,6 +614,53 @@ class Sys1JointPipelineLauncherTests(unittest.TestCase):
         )["train_sft"]
         self.assertEqual(sft[sft.index("--base-model") + 1], init)
         self.assertNotIn("--strip-think-tokens", sft)
+
+
+
+class Sys1JointComposedPipelineLauncherTests(unittest.TestCase):
+    launch = PipelineLauncherTests.launch
+
+    def test_all_stages_are_composed_and_start_from_hint_reference_composed(self):
+        for task, data_name in (("math", "math_o2"), ("countdown", "countdown_o2"), ("leetcode", "leetcode_o4")):
+            init = f"models/{data_name}/hint_reference_composed_rl/ref/model"
+            with self.subTest(task=task):
+                commands = self.launch(
+                    "sys_1_joint_composed", "INIT_RUN_ID=ref", "RESAMPLE_ROUNDS=0",
+                    "PIPELINE=create_prompts,sft_generate,train_sft,train_rl,evaluate,chain",
+                    task=task, data_name=data_name, all_commands=True,
+                    existing=(init, f"models/{data_name}/hint_reference_composed_rl/ref/evals/rl_val_k2_10s.json"))
+                creates = [c for c in commands if c[2] == "create_prompts"]
+                self.assertEqual([c[c.index("--method") + 1] for c in creates],
+                                 ["sys_1_joint_composed", "no_hint_reference", "no_hint_reference"])
+                self.assertIn("--compose-k", creates[0])
+                probes = [c for c in commands if c[2] == "generate"]
+                self.assertEqual([c[c.index("--method") + 1] for c in probes], ["no_hint_reference"] * 2)
+                builders = [c for c in commands if c[1] == "scripts.build_sys_1_joint_composed_sft"]
+                self.assertEqual(len(builders), 2)
+                for split, builder in zip(("sft_train", "sft_val"), builders):
+                    self.assertEqual(builder[3], f"data/{data_name}/problems_with_format/"
+                                                 f"{split}__sys_1_joint_composed__k2.json")
+                    self.assertEqual(builder[4], f"data/{data_name}/sft_datasets/"
+                                                 f"{split}__sys_1_joint_composed__k2__abstainmix-qwen3-14b.json")
+                    self.assertEqual(builder[builder.index("--split") + 1], split)
+                    self.assertTrue(builder[2].endswith("__canonical.json" if task == "leetcode" else "__probe.json"))
+                sft = next(c for c in commands if c[2] == "train_sft")
+                rl = next(c for c in commands if c[2] == "train_rl")
+                ev = next(c for c in commands if c[2] == "evaluate")
+                ch = next(c for c in commands if c[2] == "chain")
+                self.assertEqual(sft[sft.index("--base-model") + 1], init)
+                for command in (sft, rl, ev):
+                    self.assertEqual(command[command.index("--compose-k") + 1], "2")
+                rl_id = "12_04-sys_1_joint_composed-qwen3-4b-k2_r0.5-mean"
+                self.assertEqual(rl[rl.index("--experiment-name") + 1], rl_id)
+                self.assertEqual(rl[rl.index("--max-prompt-length") + 1], "4096")
+                self.assertIn("compose_aggregate=mean", rl)
+                self.assertIn("abstain_score=0.5", rl)
+                self.assertIn("--save-hint-pareto", rl)
+                self.assertEqual(ev[ev.index("--run-id") + 1], rl_id)
+                self.assertEqual(ch[ch.index("--results") + 1],
+                                 f"models/{data_name}/sys_1_joint_composed_rl/{rl_id}/evals/eval_k2_10s.json")
+                self.assertEqual(ch[ch.index("--max-hints") + 1], "2")
 
 
 class HintTargetLauncherTests(unittest.TestCase):

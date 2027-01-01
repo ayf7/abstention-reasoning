@@ -176,13 +176,17 @@ def _hint_histogram(values, size: int) -> np.ndarray:
     return np.bincount(np.asarray(values, dtype=np.int64), minlength=size)[:size] / len(values)
 
 
-def hint_target_metrics(problem_ids, target_k, correct, num_hints=None, hint_level=None, abstained=None):
+def hint_target_metrics(problem_ids, target_k, correct, num_hints=None, hint_level=None, abstained=None,
+                        hinted_subparts=None, requested_subpart=None):
     """Compare validation hint use with per-problem reference targets (`ref_optimal_k`).
 
     Fixed-hint-level prompts (hint_level given) are chained per problem and sample as at test time:
     the j-th sample of a problem starts at level 0 and moves to the next level only on a valid
     abstention; its hint count is the level it stops at (abstaining at the last level counts as
     incorrect). Interactive prompts use each rollout's num_hints directly.
+    Subpart-request prompts (hinted_subparts and requested_subpart given, sys_1_joint_composed) are
+    chained the same way over solved sets: from no subpart solved, a valid abstention moves to the
+    prompt that also solves the requested subpart; the hint count is the number solved.
 
     Returns (metrics, summary) where summary holds acc, distance (Wasserstein-1 between the model's
     hint-count histogram over all samples and the target histogram over problems, in hints) and
@@ -199,7 +203,12 @@ def hint_target_metrics(problem_ids, target_k, correct, num_hints=None, hint_lev
             raise ValueError(f"Problem {problem} has conflicting ref_optimal_k values")
 
     final_hints, final_correct, final_problem = [], [], []
-    if hint_level is None:
+    if hinted_subparts is not None:
+        if abstained is None or requested_subpart is None:
+            raise ValueError("abstained and requested_subpart are required to chain solved subparts")
+        _chain_subsets(problem_ids, correct, hinted_subparts, abstained, requested_subpart,
+                       final_hints, final_correct, final_problem)
+    elif hint_level is None:
         if num_hints is None:
             raise ValueError("num_hints is required without hint_level")
         final_hints = np.asarray(num_hints, dtype=np.int64).tolist()
@@ -262,6 +271,39 @@ def hint_target_metrics(problem_ids, target_k, correct, num_hints=None, hint_lev
         metrics[f"{prefix}/pct_{k}"] = float(model_hist[k])
         metrics[f"{prefix}/target_pct_{k}"] = float(target_hist[k])
     return metrics, summary
+
+
+def _chain_subsets(problem_ids, correct, hinted_subparts, abstained, requested_subpart,
+                   final_hints, final_correct, final_problem) -> None:
+    """hint_target_metrics' chain over solved subpart sets; appends each sample's final outcome."""
+    abstained = np.asarray(abstained, dtype=float) > 0.5
+    requested = np.asarray(requested_subpart, dtype=np.int64)
+    if not (len(hinted_subparts) == len(abstained) == len(requested) == len(problem_ids)):
+        raise ValueError("hinted_subparts, abstained and requested_subpart must match the number of records")
+    cells = defaultdict(list)
+    for problem, solved, ok, abstain, req in zip(problem_ids.tolist(), hinted_subparts, correct.tolist(),
+                                                 abstained.tolist(), requested.tolist()):
+        cells[(problem, frozenset(int(i) for i in solved))].append((ok, abstain, req))
+    problem_sets = defaultdict(set)
+    for problem, solved in cells:
+        problem_sets[problem].add(solved)
+    for problem in sorted(problem_sets):
+        if frozenset() not in problem_sets[problem]:
+            raise ValueError(f"Problem {problem} has no prompt without solved subparts")
+        n_samples = {len(cells[(problem, solved)]) for solved in problem_sets[problem]}
+        if len(n_samples) != 1:
+            raise ValueError(f"Problem {problem} has unequal samples per solved set: {sorted(n_samples)}")
+        for sample in range(n_samples.pop()):
+            solved = frozenset()
+            while True:
+                ok, abstain, req = cells[(problem, solved)][sample]
+                after = solved | {req}
+                if not abstain or (problem, after) not in cells:
+                    final_hints.append(len(solved))
+                    final_correct.append(bool(ok) and not abstain)
+                    final_problem.append(problem)
+                    break
+                solved = after
 
 
 def dominates(a: Dict[str, float], b: Dict[str, float]) -> bool:
